@@ -1,9 +1,9 @@
 # 檔案位置: MuSc-V2/1_infer_muscv2_no_gt.py
 # 用途: MuSc-V2 Training-Free & Zero-Shot 無損加速版
 # (Step 0: 以第一張圖為準自動對齊旋轉方向；
-#  Step 1: 圓形預遮罩 + 平行切塊 + 圓心與旋轉角快取；
-#  Step 2: Position-wise 同座標 SNAMD SWPooling + MSM + 全晶圓級 RsCon k=7 WMO；
-#  Step 3: 1024px 降維縫合濾波 + 熱力圖逆向轉回原圖方向 + 1:1 原圖畫框)
+# Step 1: 圓形預遮罩 + 平行切塊 + 圓心與旋轉角快取；
+# Step 2: Position-wise 同座標 SNAMD SWPooling + MSM + 全晶圓級 RsCon k=7 WMO；
+# Step 3: 1024px 降維縫合濾波 + 熱力圖逆向轉回原圖方向 + 1:1 原圖畫框，支援 --top_pct / --top_k 動態控制輸出張數)
 import os
 import re
 import gc
@@ -50,7 +50,7 @@ def get_available_ram_bytes() -> int:
                     parts = line.split()
                     if len(parts) >= 2:
                         host_avail = int(parts[1]) * 1024
-                        break
+                    break
     except Exception:
         pass
 
@@ -215,7 +215,7 @@ def _print_inline_progress(
     extra_str = f" | {extra_info}" if extra_info else ""
     msg = (
         f"\r⏳ [{stage_title}] |{bar}| {current}/{total} ({pct:5.1f}%) "
-        f"[{el_str}<{eta_str}, {rate:5.2f}張/s]{extra_str}   "
+        f"[{el_str}<{eta_str}, {rate:5.2f}張/s]{extra_str} "
     )
     print(msg, end="" if current < total else "\n", flush=True)
 
@@ -302,7 +302,10 @@ def estimate_rotation_angle_to_ref(
             rot = cur_norm
         else:
             mat = cv2.getRotationMatrix2D(center, deg, 1.0)
-            rot = cv2.warpAffine(cur_norm, mat, (size, size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            rot = cv2.warpAffine(
+                cur_norm, mat, (size, size),
+                flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+            )
         return float(np.dot(rot[circle_mask], ref_vec))
 
     if mode == "discrete90":
@@ -346,6 +349,7 @@ def rotate_image_or_amap(
         flags=interp, borderMode=cv2.BORDER_CONSTANT, borderValue=bv,
     )
 
+
 def rotate_point_xy(cx: float, cy: float, w: int, h: int, angle_deg: float) -> Tuple[float, float]:
     """將原圖圓心 (cx, cy) 依相同旋轉矩陣映射至旋轉後的新座標。"""
     if abs(angle_deg) < 1e-3:
@@ -354,6 +358,7 @@ def rotate_point_xy(cx: float, cy: float, w: int, h: int, angle_deg: float) -> T
     nx = mat[0, 0] * cx + mat[0, 1] * cy + mat[0, 2]
     ny = mat[1, 0] * cx + mat[1, 1] * cy + mat[1, 2]
     return float(nx), float(ny)
+
 
 # =====================================================================
 # 圓心偵測模組 (支援直接從記憶體 RGB 陣列偵測並快取，免去 Step 3 重複讀大圖)
@@ -576,7 +581,7 @@ def run_mask_preview(
 
         out_path = os.path.join(preview_dir, f"preview_{fname}")
         cv2.imwrite(out_path, vis)
-        log_and_print(f"  -> {info_txt} | 已存檔: {out_path}", log_files)
+        log_and_print(f" -> {info_txt} | 已存檔: {out_path}", log_files)
 
     med_w = float(np.median([s[0] for s in stats_list]))
     med_h = float(np.median([s[1] for s in stats_list]))
@@ -589,11 +594,11 @@ def run_mask_preview(
     rec_msg = (
         f"\n{'=' * 78}\n"
         f" [✅ Mask 預覽完成] 請開啟資料夾檢視對照圖 (紅圈=原始半徑 / 綠圈=實際遮罩 / 黃十字=圓心):\n"
-        f"    📂 {os.path.abspath(preview_dir)}\n"
+        f" 📂 {os.path.abspath(preview_dir)}\n"
         f"{'-' * 78}\n"
         f" [📐 抽樣中位數幾何統計 (原圖約 {med_w:.0f}x{med_h:.0f})]\n"
-        f"    • 像素值 : cx={med_cx:.1f}, cy={med_cy:.1f}, raw_r={med_r_raw:.1f}, 實際 mask_r={med_r_mask:.1f}\n"
-        f"    • 比例值 : cx={med_cx/med_w:.4f}, cy={med_cy/med_h:.4f}, raw_r={med_r_raw/min_side:.4f}, mask_r={med_r_mask/min_side:.4f}\n"
+        f" • 像素值 : cx={med_cx:.1f}, cy={med_cy:.1f}, raw_r={med_r_raw:.1f}, 實際 mask_r={med_r_mask:.1f}\n"
+        f" • 比例值 : cx={med_cx/med_w:.4f}, cy={med_cy/med_h:.4f}, raw_r={med_r_raw/min_side:.4f}, mask_r={med_r_mask/min_side:.4f}\n"
         f"{'=' * 78}"
     )
     log_and_print(rec_msg, log_files)
@@ -912,20 +917,20 @@ def prepare_tiled_test_pool(
         guardrail_msg = (
             f"[🛡️ 防呆檢測 — 偵測為中低解析度資料集，自動跳過切塊] "
             f"盲池解析度範圍: {min_res}~{max_res}px (中位數={med_res}px) < 大圖門檻 ({min_tiling_res}px)。\n"
-            f"   ↳ 為確保對廠外公開資料集之公平性與語意完整性，已自動切換為【整張原圖直接推論 (Full-Image Mode)】！"
+            f" ↳ 為確保對廠外公開資料集之公平性與語意完整性，已自動切換為【整張原圖直接推論 (Full-Image Mode)】！"
         )
     else:
         os.makedirs(tiled_pool_dir, exist_ok=True)
         guardrail_msg = (
             f"[🛡️ 防呆檢測 — 偵測到高解析度大圖，自動啟用平行切塊] "
             f"盲池解析度範圍: {min_res}~{max_res}px (中位數={med_res}px) >= 大圖門檻 ({min_tiling_res}px)。\n"
-            f"   ↳ 共 {large_img_count}/{len(img_paths)} 張大圖將執行 {tile_size}x{tile_size} (Overlap={tile_overlap}) "
+            f" ↳ 共 {large_img_count}/{len(img_paths)} 張大圖將執行 {tile_size}x{tile_size} (Overlap={tile_overlap}) "
             f"高解析度重疊切塊 (Workers={num_workers}, 無壓縮 PNG + 圓心與旋轉角快取)！"
         )
     if pre_mask:
         os.makedirs(tiled_pool_dir, exist_ok=True)
         guardrail_msg += (
-            f"\n   ↳ [⭕ 推論前圓形 Mask 已啟用] margin={pre_mask_margin:g}, fill={pre_mask_fill}, "
+            f"\n ↳ [⭕ 推論前圓形 Mask 已啟用] margin={pre_mask_margin:g}, fill={pre_mask_fill}, "
             f"manual=(cx={manual_cx:g}, cy={manual_cy:g}, r={manual_r:g})"
         )
     log_and_print("\n" + guardrail_msg, log_files)
@@ -960,7 +965,11 @@ def prepare_tiled_test_pool(
     skipped_bg_tiles = 0
     rotated_img_count = 0
     num_pool_imgs = len(tasks)
-    eff_workers = max(1, min(int(num_workers), num_pool_imgs)) if (large_img_count > 0 or pre_mask or align_mode != "off") else 1
+    eff_workers = (
+        max(1, min(int(num_workers), num_pool_imgs))
+        if (large_img_count > 0 or pre_mask or align_mode != "off")
+        else 1
+    )
     t_tile_loop_start = time.perf_counter()
 
     ordered_results: Dict[str, Dict] = {}
@@ -1394,11 +1403,15 @@ def run_muscv2_zero_shot_inference(
         if manifest.get("large_img_count", 0) > 0
         else "整張原圖直接互評 (Full-Image)"
     )
-    peer_desc = "全體互評 (N×N)" if (max_peer_tiles <= 0 or max_group_size <= max_peer_tiles) else f"抽樣互評 (MaxPeers={max_peer_tiles})"
+    peer_desc = (
+        "全體互評 (N×N)"
+        if (max_peer_tiles <= 0 or max_group_size <= max_peer_tiles)
+        else f"抽樣互評 (MaxPeers={max_peer_tiles})"
+    )
     log_and_print(
         f"\n[Step 2 — MuSc-V2 Zero-Shot 互評推理 ({mode_desc})] Device={device} | Images={num_images} | TotalTiles={total_tiles_all}\n"
-        f"   ↳ 核心演算法: Layers={use_layers} | r_list={r_list} (SNAMD SWPooling) | {peer_desc} | Mutual_Ratio={mutual_ratio:.2f} | 全晶圓級 RsCon={'ON(k=7)' if rscon_weight > 0 else 'OFF'}\n"
-        f"   ↳ 加速配置  : BatchSize={infer_batch_size} | I/O Workers={num_workers} | AMP={amp_str if use_amp else 'off'} | {extract_mode_str}",
+        f" ↳ 核心演算法: Layers={use_layers} | r_list={r_list} (SNAMD SWPooling) | {peer_desc} | Mutual_Ratio={mutual_ratio:.2f} | 全晶圓級 RsCon={'ON(k=7)' if rscon_weight > 0 else 'OFF'}\n"
+        f" ↳ 加速配置 : BatchSize={infer_batch_size} | I/O Workers={num_workers} | AMP={amp_str if use_amp else 'off'} | {extract_mode_str}",
         log_files,
     )
 
@@ -1509,8 +1522,10 @@ def run_muscv2_zero_shot_inference(
 
                 for layer_step, l_idx in enumerate(use_layers, 1):
                     hook_holder = {}
+
                     def _hook(_mod, _inp, out):
                         hook_holder["feat"] = out[0] if isinstance(out, tuple) else out
+
                     handle = blocks[l_idx].register_forward_hook(_hook)
 
                     for start_i in range(0, m_tiles, infer_batch_size):
@@ -1628,6 +1643,7 @@ def build_2d_feather_weight(h: int, w: int, overlap: int) -> np.ndarray:
             w1d[:ramp] = rising
             w1d[-ramp:] = rising[::-1]
         return w1d
+
     return np.outer(_1d_ramp(h, overlap), _1d_ramp(w, overlap)).astype(np.float32)
 
 
@@ -1907,22 +1923,39 @@ def compute_dynamic_effective_threshold(
     auto_percentile: float = 95.0,
     sigma_k: float = 3.5,
     top_k: int = 0,
+    top_pct: float = 5.0,
 ) -> Tuple[float, str]:
-    """雙百分位門檻判定：僅計算 Top 5% (P95) 與 Top 3% (P97)，固定以 Top 5% 作為輸出紅框之有效門檻。"""
+    """依動態參數決定畫框門檻：優先看 --top_k，其次看 --top_pct (100=全輸出，其餘為 Top X%)。"""
     scores_arr = np.array(pool_scores, dtype=np.float32)
     if scores_arr.size == 0:
         fallback = float(min_threshold)
         return fallback, f"無樣本保底門檻 ({fallback:.4f})"
 
     total_n = int(scores_arr.size)
-    thresh_top5 = float(np.percentile(scores_arr, 95.0))
-    thresh_top3 = float(np.percentile(scores_arr, 97.0))
 
-    top5_count = int(np.sum(scores_arr >= thresh_top5))
-    top5_pct = (top5_count / total_n) * 100.0
+    # 模式 A：指定固定張數 (--top_k > 0)
+    if top_k > 0:
+        k = min(int(top_k), total_n)
+        sorted_desc = np.sort(scores_arr)[::-1]
+        eff_th = float(sorted_desc[k - 1])
+        desc = f"採用 [Top-{k} 張] 模式，切點分數 = {eff_th:.4f} (輸出前 {k}/{total_n} 張, {k/total_n*100:.2f}%)"
+        return eff_th, desc
+
+    # 模式 B：100% 全輸出 (--top_pct >= 100)
+    if top_pct >= 100.0:
+        desc = f"採用 [Top 100% 全輸出] 模式，門檻 = 0.0000 (輸入資料集全部 {total_n} 張皆畫框輸出)"
+        return 0.0, desc
+
+    # 模式 C：自訂前 X% (0 < top_pct < 100)
+    pct_clamped = max(0.01, min(99.99, float(top_pct)))
+    p_val = 100.0 - pct_clamped
+    eff_th = float(np.percentile(scores_arr, p_val))
+    cut_cnt = int(np.sum(scores_arr >= eff_th))
+    cut_pct = (cut_cnt / total_n) * 100.0
+
+    thresh_top3 = float(np.percentile(scores_arr, 97.0))
     top3_count = int(np.sum(scores_arr >= thresh_top3))
     top3_pct = (top3_count / total_n) * 100.0
-
     if top3_count == 0:
         top3_cut_info = f"高於全體最高分 ({float(np.max(scores_arr)):.4f})，切出 0 張 (0.00%)"
     else:
@@ -1932,12 +1965,12 @@ def compute_dynamic_effective_threshold(
         )
 
     desc = (
-        f"採用 [Top 5% (P95)] = {thresh_top5:.4f} 作為畫框門檻 "
-        f"(切出 {top5_count}/{total_n} 張, {top5_pct:.2f}%)\n"
-        f"           ├─ Top 5% (P95) 門檻 : {thresh_top5:.4f} (輸出 Bounding Box 基準)\n"
-        f"           └─ Top 3% (P97) 參考 : {top3_cut_info}"
+        f"採用 [Top {pct_clamped:g}% (P{p_val:g})] = {eff_th:.4f} 作為畫框門檻 "
+        f"(切出 {cut_cnt}/{total_n} 張, {cut_pct:.2f}%)\n"
+        f" ├─ Top {pct_clamped:g}% (P{p_val:g}) 門檻 : {eff_th:.4f} (輸出 Bounding Box 基準)\n"
+        f" └─ Top 3% (P97) 參考 : {top3_cut_info}"
     )
-    return thresh_top5, desc
+    return eff_th, desc
 
 
 def compute_blind_pool_eval_metrics(ranking_records: List[Dict]) -> Optional[Dict[str, float]]:
@@ -2122,6 +2155,7 @@ def stitch_and_filter_anomalies(
     log_files: List[str],
     stitch_max_dim: int = 1024,
     num_workers: int = 8,
+    top_pct: float = 5.0,
 ) -> Tuple[int, int, float, str, str, str]:
     """多核心平行縫合、逆向轉回原圖角度與篩選畫框。"""
     os.makedirs(final_amap_dir, exist_ok=True)
@@ -2223,11 +2257,12 @@ def stitch_and_filter_anomalies(
         auto_percentile=auto_percentile,
         sigma_k=sigma_k,
         top_k=top_k,
+        top_pct=top_pct,
     )
 
     log_and_print(
         f"[Step 3.2] 異常判定門檻設定: {thresh_mode_str}\n"
-        f"           (模型範式=MuSc-V2 Training-Free Zero-Shot | 縫合畫布={canvas_desc} | "
+        f" (模型範式=MuSc-V2 Training-Free Zero-Shot | 縫合畫布={canvas_desc} | "
         f"計分模式={'RAW未濾波' if raw_score_mode else '防誤報純化濾波'}, "
         f"圓周邊緣抑制={'OFF(Raw)' if raw_score_mode else wafer_edge_mode}, "
         f"邊界縮減={0.0 if raw_score_mode else wafer_edge_margin * 100:.1f}%, "
@@ -2252,7 +2287,9 @@ def stitch_and_filter_anomalies(
         top_k_score = item["top_k_score"]
         h, w = meta["height"], meta["width"]
 
-        if max_score < effective_threshold:
+        # 若指定 top_k，嚴格限制只輸出前 top_k 名（避免同分多出）
+        skip_by_thresh = (rank_idx > top_k) if top_k > 0 else (max_score < effective_threshold)
+        if skip_by_thresh:
             if cache_npy_path and os.path.exists(cache_npy_path):
                 try:
                     os.remove(cache_npy_path)
@@ -2292,6 +2329,16 @@ def stitch_and_filter_anomalies(
             min_area_ratio=min_area_ratio,
             raw_score_mode=raw_score_mode,
         )
+
+        # 若為全輸出 (top_pct >= 100) 或指定 top_k，濾波切不到框時針對最高分點保底畫框
+        if not bboxes_scaled and (top_pct >= 100.0 or top_k > 0):
+            bboxes_scaled, _ = extract_tight_bboxes_for_anomaly_image(
+                refined_amap=active_amap,
+                img_threshold=0.0,
+                core_ratio=core_ratio,
+                min_area_ratio=0.0,
+                raw_score_mode=True,
+            )
 
         if not bboxes_scaled:
             del active_amap
@@ -2346,7 +2393,7 @@ def stitch_and_filter_anomalies(
             cv2.rectangle(bbox_canvas, (x1, ty1), (x1 + tw + 6, ty1 + th_txt + 6), (0, 0, 255), -1)
             cv2.putText(
                 bbox_canvas, label_txt, (x1 + 3, ty1 + th_txt + 2),
-                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), font_thickness, cv2.LINE_AA
+                cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), font_thickness, cv2.LINE_AA,
             )
 
         safe_out_fname = re.sub(r"[\\/]+", "__", fname)
@@ -2377,7 +2424,7 @@ def stitch_and_filter_anomalies(
         )
         cv2.putText(
             banner, banner_txt, (12, int(banner_h * 0.72)),
-            cv2.FONT_HERSHEY_SIMPLEX, max(0.5, banner_h / 55.0), (0, 220, 255), 2, cv2.LINE_AA
+            cv2.FONT_HERSHEY_SIMPLEX, max(0.5, banner_h / 55.0), (0, 220, 255), 2, cv2.LINE_AA,
         )
         final_vis = np.vstack([banner, tri_panel])
         vis_out_path = os.path.join(anomaly_dir, prefixed_img_name)
@@ -2432,10 +2479,10 @@ def stitch_and_filter_anomalies(
     metrics_report_header = ""
     if eval_metrics is not None:
         metrics_summary_line = (
-            f"      🏆 模擬盲池量化指標 (Eval)     : "
+            f" 🏆 模擬盲池量化指標 (Eval) : "
             f"I-AUROC={eval_metrics['auroc']:.4f} | I-AP={eval_metrics['ap']:.4f} | "
             f"F1-max={eval_metrics['f1_max']:.4f} (@{eval_metrics['best_thresh']:.4f})\n"
-            f"      🎯 當前門檻實測表現 (Current)    : "
+            f" 🎯 當前門檻實測表現 (Current) : "
             f"Recall={eval_metrics['recall']*100:.2f}% ({eval_metrics['tp']}/{eval_metrics['n_pos']}) | "
             f"FPR={eval_metrics['fpr']*100:.2f}% ({eval_metrics['fp']}/{eval_metrics['n_neg']}) | "
             f"Precision={eval_metrics['precision']*100:.2f}% | F1={eval_metrics['f1_cur']*100:.2f}%\n"
@@ -2450,13 +2497,13 @@ def stitch_and_filter_anomalies(
 
     dist_summary_lines = (
         f"{metrics_summary_line}"
-        f"      📊 正常圖分數分佈 ({'RAW未濾波' if raw_score_mode else '防誤報濾波後'}) : "
+        f" 📊 正常圖分數分佈 ({'RAW未濾波' if raw_score_mode else '防誤報濾波後'}) : "
         f"Max={max_s:.4f} | P99={p99_s:.4f} | P95={p95_s:.4f} | Median={median_s:.4f} | Mean={mean_s:.4f} | Std={std_s:.4f}\n"
-        f"      📐 正常圖門檻參考值              : mean+1*std={m1std:.4f} | mean+2*std={m2std:.4f} | mean+3*std={m3std:.4f}\n"
-        f"      🔬 濾波前後正常圖對照 (Ablation) : "
+        f" 📐 正常圖門檻參考值 : mean+1*std={m1std:.4f} | mean+2*std={m2std:.4f} | mean+3*std={m3std:.4f}\n"
+        f" 🔬 濾波前後正常圖對照 (Ablation) : "
         f"[未濾波 Raw] Max={raw_max_s:.4f}, Mean={raw_mean_s:.4f}, Std={raw_std_s:.4f} vs "
         f"[防誤報濾波] Max={filt_max_s:.4f}, Mean={filt_mean_s:.4f}, Std={filt_std_s:.4f}\n"
-        f"      🩺 模型過擬合自檢 (Overfit)      : 🟢 Zero-Shot Training-Free (無參數訓練，天生 0 過擬合風險)"
+        f" 🩺 模型過擬合自檢 (Overfit) : 🟢 Zero-Shot Training-Free (無參數訓練，天生 0 過擬合風險)"
     )
 
     report_txt = os.path.join(out_dir, "escape_ranking_report.txt")
@@ -2466,7 +2513,7 @@ def stitch_and_filter_anomalies(
         f.write("=== MuSc-V2 High-Res Zero-Shot Anomaly Detection Report (Training-Free) ===\n")
         f.write(
             f"Score Mode: {'RAW_UNFILTERED' if raw_score_mode else 'FILTERED_ROBUST'} | "
-            f"Threshold Mode: {thresh_mode} | Effective Threshold: {effective_threshold:.4f} | "
+            f"Threshold Mode: {thresh_mode} | Top_Pct: {top_pct:g}% | Top_K: {top_k} | Effective Threshold: {effective_threshold:.4f} | "
             f"Stitch Canvas: {canvas_desc} | "
             f"Wafer Edge Mode: {'off(raw)' if raw_score_mode else wafer_edge_mode} (Margin: {wafer_edge_margin:.3f})\n"
             f"Core Box Ratio: {core_ratio:.2f} | Exported Anomaly Images: {anomaly_count} | "
@@ -2474,10 +2521,10 @@ def stitch_and_filter_anomalies(
             f"{metrics_report_header}"
             f"Non-Golden Normal Score Dist: Max={max_s:.4f} | P99={p99_s:.4f} | P95={p95_s:.4f} | "
             f"Median={median_s:.4f} | Mean={mean_s:.4f} | Std={std_s:.4f}\n"
-            f"Ablation Compare (Normal)   : Raw_Max={raw_max_s:.4f}, Raw_Mean={raw_mean_s:.4f} vs "
+            f"Ablation Compare (Normal) : Raw_Max={raw_max_s:.4f}, Raw_Mean={raw_mean_s:.4f} vs "
             f"Filtered_Max={filt_max_s:.4f}, Filtered_Mean={filt_mean_s:.4f}\n"
-            f"Threshold Ref (Mean+k*Std)  : mean+1*std={m1std:.4f} | mean+2*std={m2std:.4f} | mean+3*std={m3std:.4f}\n"
-            f"Overfit Diagnostic          : 🟢 Training-Free Zero-Shot (No Training Overfit)\n"
+            f"Threshold Ref (Mean+k*Std) : mean+1*std={m1std:.4f} | mean+2*std={m2std:.4f} | mean+3*std={m3std:.4f}\n"
+            f"Overfit Diagnostic : 🟢 Training-Free Zero-Shot (No Training Overfit)\n"
         )
         f.write("-" * 145 + "\n")
         f.write(
@@ -2497,7 +2544,7 @@ def stitch_and_filter_anomalies(
         writer.writerow([
             "Rank", "Original_Filename", "Status", "Max_Score",
             "Raw_Max_Score", "Filtered_Max_Score", "Filter_Delta",
-            "TopK_Mean_Score", "Num_BBoxes", "Saved_Anomaly_Filename", "Resolution"
+            "TopK_Mean_Score", "Num_BBoxes", "Saved_Anomaly_Filename", "Resolution",
         ])
         for r in ranking_records:
             writer.writerow([
@@ -2543,7 +2590,7 @@ def main():
     parser.add_argument("--rscon_weight", type=float, default=0.15, help="MuSc-V2 全晶圓級 RsCon 重評開關 (>0 啟用 k=7 WMO，0 關閉)")
     parser.add_argument("--max_peer_tiles", type=int, default=400, help="單座標互評時每個 Query 最多抽樣比較的他片圖塊數 (設 0 則全體 N×N 互評)")
 
-    # 門檻與動態對齊參數
+    # 門檻與動態輸出張數參數
     parser.add_argument(
         "--thresh_mode", type=str, default="auto",
         choices=["auto", "hybrid", "mean_std", "percentile", "top_k", "fixed"],
@@ -2551,7 +2598,11 @@ def main():
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--min_threshold", type=float, default=0.0)
     parser.add_argument("--auto_percentile", type=float, default=95.0)
-    parser.add_argument("--top_k", type=int, default=0)
+    parser.add_argument("--top_k", type=int, default=0, help="大於 0 時強制輸出分數最高的前 K 張畫框圖 (優先於 --top_pct)")
+    parser.add_argument(
+        "--top_pct", type=float, default=5.0,
+        help="自訂輸出前幾 %% 的畫框圖（例如 5=前5%%、20=前20%%、100=全部輸出）",
+    )
     parser.add_argument("--sigma_k", type=float, default=3.5)
 
     # 防誤報純化與智慧切塊防呆參數
@@ -2614,7 +2665,7 @@ def main():
         f"[MuSc-V2 Zero-Shot 無GT抓漏純推論啟動時間] {start_dt_str}\n"
         f"[本次專屬時間戳記輸出目錄] {run_out_dir}\n"
         f"[無損加速設定] Align={args.align_mode} | BatchSize={args.infer_batch_size} | Workers={args.num_workers} | "
-        f"StitchCanvas={args.stitch_max_dim}px | AMP={args.amp_dtype}\n"
+        f"StitchCanvas={args.stitch_max_dim}px | AMP={args.amp_dtype} | TopPct={args.top_pct:g}% | TopK={args.top_k}\n"
         f"{'=' * 75}",
         log_files,
     )
@@ -2762,6 +2813,7 @@ def main():
         log_files=log_files,
         stitch_max_dim=args.stitch_max_dim,
         num_workers=args.num_workers,
+        top_pct=args.top_pct,
     )
     stitch_vis_sec = time.perf_counter() - t_stitch_start
 
@@ -2779,29 +2831,29 @@ def main():
         f"\n{'=' * 75}\n"
         f" [✅ MuSc-V2 推論完成 — 整體時間與所有檔案儲存位置總覽]\n"
         f"{'-' * 75}\n"
-        f"  [1] 整體推論階段總時間 (Total Inference Time) : {format_duration(total_infer_time)}\n"
-        f"      ├─ {step1_label:<38} : {format_duration(test_tile_sec)}"
+        f" [1] 整體推論階段總時間 (Total Inference Time) : {format_duration(total_infer_time)}\n"
+        f" ├─ {step1_label:<38} : {format_duration(test_tile_sec)}"
         f"{' (Cached)' if used_png_tile_cache else ''}\n"
-        f"      ├─ Step 2 MuSc-V2 同座標互評與全晶圓RsCon (BS={args.infer_batch_size}) : {format_duration(model_infer_sec)}\n"
-        f"      ├─ Step 3 RAM 縫合、逆轉原圖與{'未濾波' if args.raw_score_mode else '防誤報濾波'}畫框 (Canvas<={args.stitch_max_dim}px) : {format_duration(stitch_vis_sec)}\n"
-        f"      └─ 平均每張原圖推論耗時 ({num_test_images} 張原圖)         : {avg_infer_per_img:.2f} 秒/張\n"
+        f" ├─ Step 2 MuSc-V2 同座標互評與全晶圓RsCon (BS={args.infer_batch_size}) : {format_duration(model_infer_sec)}\n"
+        f" ├─ Step 3 RAM 縫合、逆轉原圖與{'未濾波' if args.raw_score_mode else '防誤報濾波'}畫框 (Canvas<={args.stitch_max_dim}px) : {format_duration(stitch_vis_sec)}\n"
+        f" └─ 平均每張原圖推論耗時 ({num_test_images} 張原圖) : {avg_infer_per_img:.2f} 秒/張\n"
         f"{'-' * 75}\n"
-        f"  [2] 任務全程總執行時間 (Total Wall Time)      : {format_duration(total_wall_time)}\n"
+        f" [2] 任務全程總執行時間 (Total Wall Time) : {format_duration(total_wall_time)}\n"
         f"{'-' * 75}\n"
-        f"  [3] 門檻篩選統計與分數分佈 (Score={'RAW' if args.raw_score_mode else 'FILTERED'}, Mode={args.thresh_mode}, Eff_Thresh={eff_thresh:.4f}):\n"
-        f"      🚨 超過門檻判定異常並畫框輸出 : {anomaly_count} 張\n"
-        f"      ✅ 未達門檻或微塵濾除直接略過 : {skipped_count} 張 (不輸出圖片)\n"
+        f" [3] 門檻篩選統計與分數分佈 (Score={'RAW' if args.raw_score_mode else 'FILTERED'}, TopPct={args.top_pct:g}%, TopK={args.top_k}, Eff_Thresh={eff_thresh:.4f}):\n"
+        f" 🚨 超過門檻判定異常並畫框輸出 : {anomaly_count} 張\n"
+        f" ✅ 未達門檻或微塵濾除直接略過 : {skipped_count} 張 (不輸出圖片)\n"
         f"{dist_summary_lines}\n"
         f"{'-' * 75}\n"
-        f"  [4] 本次推論結果儲存資料夾清單 (Saved Directories & Files):\n"
-        f"      🧹 子圖塊碎片 Tile .npy 狀態  : 已於 RAM 拼接完成後立即自動銷毀 (0 殘留)\n"
-        f"      📂 本次時間戳記推論主資料夾   : {run_out_dir}\n"
-        f"          ├── 異常紅框三合一對照圖  : {anomaly_dir}\n"
-        f"          ├── 異常1:1全解析度紅框圖 : {anomaly_fullres_bbox_dir}\n"
-        f"          ├── 異常熱力圖矩陣(.npy)  : {amap_dump_dir}\n"
-        f"          ├── 完整排名報表 (TXT)    : {report_txt_path}\n"
-        f"          ├── 完整排名報表 (CSV)    : {report_csv_path}\n"
-        f"          └── 本次執行日誌 (log.txt): {fixed_log_txt}\n"
+        f" [4] 本次推論結果儲存資料夾清單 (Saved Directories & Files):\n"
+        f" 🧹 子圖塊碎片 Tile .npy 狀態 : 已於 RAM 拼接完成後立即自動銷毀 (0 殘留)\n"
+        f" 📂 本次時間戳記推論主資料夾 : {run_out_dir}\n"
+        f" ├── 異常紅框三合一對照圖 : {anomaly_dir}\n"
+        f" ├── 異常1:1全解析度紅框圖 : {anomaly_fullres_bbox_dir}\n"
+        f" ├── 異常熱力圖矩陣(.npy) : {amap_dump_dir}\n"
+        f" ├── 完整排名報表 (TXT) : {report_txt_path}\n"
+        f" ├── 完整排名報表 (CSV) : {report_csv_path}\n"
+        f" └── 本次執行日誌 (log.txt): {fixed_log_txt}\n"
         f"{'=' * 75}"
     )
 
