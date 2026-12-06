@@ -20,7 +20,7 @@
 * **智慧解析度防呆切塊與 Docker cgroup 記憶體感知**：
   * 自動偵測圖片解析度：廠內大圖（$\ge 1536\text{px}$，如 $4096 \times 4096$、$5000 \times 5000$）自動切為 $512 \times 512$（重疊 $64\text{px}$ / $12.5\%$）並跳過純黑背景塊；廠外公開集（$< 1536\text{px}$）自動維持整張原圖推論。
   * 自動同時偵測實體主機與 Docker cgroup (v1/v2) 記憶體上限，安全切換單次 Forward 全層收集（4 倍提速）或單層串流模式。
-* **CSV 自動化比對、母體維護、原圖收集與抽樣評估工具組**：內建 8 支獨立 Python 腳本（`build_master_gt.py`、`recalc_metrics.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`make_dataset1_gt.py`、`eval_dataset1.py`、`export_clean_defects.py`、`collect_top5_dataset2.py`），全面取代人工檔名比對，完整涵蓋 Dataset 1（含全體與各批次 Accuracy / AUROC / AP / F1-max）與 Dataset 2（純瑕疵無框原圖回溯收集）工作流（詳見[第六節](#六自動化評估母體維護與資料集建置工具組csv-流程)）。
+* **CSV 自動化比對、母體維護、原圖收集與抽樣評估工具組**：內建 8 支獨立 Python 腳本（`build_master_gt.py`、`recalc_metrics.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`make_dataset1_gt.py`、`eval_dataset1.py`、`export_clean_defects.py`、`collect_top5_dataset2.py`），全面取代人工檔名比對，完整涵蓋 Dataset 1（1:1 鎖定通用門檻）與 Dataset 2（4%／25:1 實測、AUROC、ROC 最佳切點與固定門檻驗證）工作流（詳見[第六節](#六自動化評估母體維護與資料集建置工具組csv-流程)）。
 
 ---
 
@@ -30,7 +30,7 @@
    ```bash
    conda activate muscv2
    ```
-   > 若使用第六節的自動化評估腳本，請確認環境已安裝 `pandas` 與 `scikit-learn`（`collect_top5_dataset2.py` 採用純 Python 內建套件，無需額外安裝）。
+   > 若使用第六節的自動化評估腳本，請確認環境已安裝 `pandas`、`scikit-learn` 與 `matplotlib`（用於自動繪製 ROC 曲線圖；`collect_top5_dataset2.py` 則採純 Python 內建套件，無需額外安裝）。
 2. **離線預訓練權重放置位置（公司無外網環境必看）**：
    腳本具備離線權重自動搜尋機制（`--ckpt auto`），會依序掃描以下路徑中的 `.pth` / `.pt` / `.bin` 權重檔（優先匹配 `dinov2_vitl14` → `dinov3` → `dinov2`）：
    * `./dinov2_vitl14_pretrain.pth`（直接放在專案根目錄最方便）
@@ -216,49 +216,95 @@ MuSc-V2/
 
 ## 六、自動化評估、母體維護與資料集建置工具組（CSV 流程）
 
-為解決廠內長檔名人工核對容易出錯的問題，本專案提供 8 支獨立 Python 自動化腳本，透過 CSV 串聯「**母體建置 → 工程師複判重算 → 原圖回溯收集 → 抽樣／手動建集 → 推論自動對答案（Accuracy / AUROC / AP / F1-max）**」完整閉環。
+為解決廠內長檔名人工核對容易出錯的問題，並對齊 **「Dataset 1 鎖定產線通用門檻 $T_{\text{gen}}$ → Dataset 2（4%／25:1）獨立驗證三組核心指標」** 的評估標準，本專案提供 8 支獨立 Python 自動化腳本，透過 CSV 串聯完整實驗閉環。
 
-### 1. 工具清單與使用情境對照
+### 1. 全工具用途與輸入／輸出對照
 
-| 腳本名稱 | 適用情境 | 主要輸入 | 主要輸出 |
+| 腳本名稱 | 角色定位與用途 | 主要輸入 | 主要輸出 |
 | :--- | :--- | :--- | :--- |
-| `build_master_gt.py` | 初次建置 Dataset 2 瑕疵母體總表（自動剝除 Rank 前綴並扣 Overlap） | 各批 `raw_dir`、`foundad_dir`、`muscv2_dir` | `master_gt.csv` |
-| `recalc_metrics.py` | 工程師複判更新 `master_gt.csv` 後一鍵重算母體與雙模型 Recall | `master_gt.csv` | `summary_metrics.csv` |
-| `calc_batch_distribution.py` | 統計各批真實正常／瑕疵張數與比例 | `master_gt.csv` + 各批 `raw_dir` | `batch_distribution.csv` |
-| `export_clean_defects.py` | 依 `master_gt.csv` 匯出工程師確認之純瑕疵無框原圖（按批次分夾） | `master_gt.csv` + 各批 `raw_dir` | `Dataset2_clean_defects/<Batch>/` |
-| `collect_top5_dataset2.py` | **純內建套件**，直接從 Top 5% 畫框資料夾剝前綴回溯複製無框原圖 | 各批 `raw_dir`、`boxed_dir` | `Dataset2_top5_clean/<最後3層路徑>/` + 清單 CSV |
-| `sample_experiment.py` | 依 `master_gt.csv` 執行 Uniform Sampling 抽樣建集並產出答案卷 | `master_gt.csv` + 各批 `raw_dir` | `exp_<MODE>/images/`、`dataset1_gt.csv` |
-| `make_dataset1_gt.py` | 針對**已手動分好資料夾**的 Dataset 1 自動掃描產出答案卷 | `Dataset1_28Layer/<Batch>/{Defect,Normal}` | `dataset1_gt.csv` |
-| `eval_dataset1.py` | 推論完畢自動對答案，計算全體與各批次 Accuracy / AUROC / AP / F1-max | `dataset1_gt.csv` + `escape_ranking_report.csv` | `dataset1_eval_detail.csv` + 終端機報表 |
+| `build_master_gt.py` | **母體初次建置**：比對 FoundAD 與 MuSc-V2 瑕疵資料夾，自動剝除 `Rank` 前綴、還原原檔名並扣除 Overlap | 各批 `raw_dir`、`foundad_dir`、`muscv2_dir` | `master_gt.csv` |
+| `recalc_metrics.py` | **母體複判重算**：工程師退回誤報（將 `engineer_confirmed` 改為 `0`）後，一鍵重算最新瑕疵母體數與雙模型初步涵蓋率（*僅供母體統計，不作為 Dataset 2 最終評估指標*） | `master_gt.csv` | `summary_metrics.csv` |
+| `calc_batch_distribution.py` | **各批分布盤點**：統計各批次真實正常／瑕疵張數與比例，抽 Dataset 2 前用來確認各批正常品是否足夠 25:1 | `master_gt.csv` + 各批 `raw_dir` | `batch_distribution.csv` |
+| `sample_experiment.py` | **自動化抽樣建集（核心）**：依 `master_gt.csv` 執行 Uniform Sampling，支援 `1_to_1`（Dataset 1）與 `25_to_1`（Dataset 2，4% 瑕疵）等模式，複製乾淨無框原圖並產出答案卷 | `master_gt.csv` + 各批 `raw_dir` | `exp_<MODE>/images/`、`dataset1_gt.csv` 或 `dataset2_gt.csv` |
+| `make_dataset1_gt.py` | **手動資料夾掃描（選用）**：若 Dataset 1 為人工手動分好 `Defect/` 與 `Normal/` 資料夾，直接掃描產出答案卷 | `Dataset1_28Layer/<Batch>/{Defect,Normal}` | `dataset1_gt.csv` |
+| `eval_dataset1.py` | **Dataset 1 & 2 統一評估腳本（核心）**：讀取 `escape_ranking_report.csv` 與答案卷，輸出 **AUROC**、**ROC 最佳切點（Youden's J）P/R**、**套用 `--fixed_threshold` 通用門檻 P/R**，並自動繪製 ROC 曲線圖 | `dataset1_gt.csv` / `dataset2_gt.csv` + `escape_ranking_report.csv` | `*_eval_summary.csv`、`*_eval_detail.csv`、`*_eval_roc_curve.png` |
+| `export_clean_defects.py` | **純瑕疵原圖匯出（選用）**：依 `master_gt.csv` 匯出工程師確認之純瑕疵無框原圖（按批次分夾） | `master_gt.csv` + 各批 `raw_dir` | `Dataset2_clean_defects/<Batch>/` |
+| `collect_top5_dataset2.py` | **純內建套件原圖回溯（選用）**：無需安裝 `pandas`，直接從 Top 5% 畫框資料夾剝前綴回溯複製無框原圖 | 各批 `raw_dir`、`boxed_dir` | `Dataset2_top5_clean/<最後3層路徑>/` + 清單 CSV |
 
 ---
 
-### 2. 兩條標準工作流
+### 2. 所有檔案的標準使用順序（End-to-End 完整流程）
 
-#### 工作流 A：手動建好 Dataset 1 資料夾 → 快速算出全體與各批次 Accuracy
-1. `python3 make_dataset1_gt.py`（掃描 `Dataset1_28Layer/<Batch>/{Defect,Normal}` 產出 `dataset1_gt.csv`）
-2. `bash run_inside_muscv2.sh /path/to/Dataset1_28Layer`（三批合併同池互評，產出 `escape_ranking_report.csv`）
-3. `python3 eval_dataset1.py`（自動計算全體與各批次 Accuracy、AUROC-cls、AP-cls、F1-max-cls 與混淆矩陣）
+#### 階段一：瑕疵母體建置與維護（只需在初次建置或工程師更新覆核名單時執行）
+1. **初次建置母體**：設定好路徑後執行 `python3 build_master_gt.py`，產出 `master_gt.csv`。
+2. **工程師覆核更新**：若工程師退回部分誤報圖，直接開啟 `master_gt.csv` 將該列的 `engineer_confirmed` 改為 `0`（**不需重跑 `build_master_gt.py`**）。
+3. **確認各批母體與正常品張數**：
+   ```bash
+   python3 recalc_metrics.py            # 確認各批最新確認瑕疵數
+   python3 calc_batch_distribution.py   # 確認各批正常品總數是否足夠 25:1 抽樣
+   ```
 
-#### 工作流 B：全自動母體維護與抽樣實驗閉環
-1. `python3 build_master_gt.py` ➔ 產出 `master_gt.csv`（僅初次建置跑一次；日後工程師退回誤報時，開啟 CSV 將 `engineer_confirmed` 改為 `0` 即可）
-2. `python3 recalc_metrics.py` / `python3 calc_batch_distribution.py` ➔ 更新最新 Recall 與各批分布表
-3. `python3 export_clean_defects.py`（或推論後直接跑 `python3 collect_top5_dataset2.py`）➔ 回溯 `raw_dir` 收集乾淨無框瑕疵原圖
-4. `python3 sample_experiment.py` ➔ `bash run_inside_muscv2.sh ./exp_<MODE>/images` ➔ `python3 eval_dataset1.py`
+#### 階段二：Dataset 1（28 Layer 1:1 驗證集）— 鎖定產線通用門檻 $T_{\text{gen}}$
+1. **抽樣建集（30 張，各批 5 瑕疵 + 5 正常）**：
+   ```bash
+   python3 sample_experiment.py --mode 1_to_1
+   ```
+   > 若改採手動分好的資料夾，則改執行 `python3 make_dataset1_gt.py` 產出 `dataset1_gt.csv`。
+2. **三批合併同池推論**：
+   ```bash
+   bash run_inside_muscv2.sh ./exp_1_to_1/images
+   ```
+3. **計算 Dataset 1 指標並鎖定通用門檻 $T_{\text{gen}}$**：
+   ```bash
+   python3 eval_dataset1.py \
+     --gt ./exp_1_to_1/dataset1_gt.csv \
+     --pred ./wafer_escape_results/inside_no_gt_muscv2_<Dataset1_TAG>/<時間戳>/escape_ranking_report.csv
+   ```
+   > 執行完畢後，記錄終端機印出的 **`T_gen`**（即 Dataset 1 的 ROC 最佳切點門檻），供階段三原封不動套用。
+
+#### 階段三：Dataset 2（28 Layer 4%／25:1 測試集）— 獨立驗證與對齊 FoundAD
+1. **抽樣建集（正常：瑕疵 = 25：1，約 4% 瑕疵比例）**：
+   ```bash
+   # 建議加上 --exclude_gt 避免重複抽到 Dataset 1 的圖片
+   python3 sample_experiment.py --mode 25_to_1 --exclude_gt ./exp_1_to_1/dataset1_gt.csv
+
+   # 若某批正常池不足 25 倍且欲嚴格維持 25:1，可加上 --strict_ratio 自動下修該批瑕疵數
+   python3 sample_experiment.py --mode 25_to_1 --exclude_gt ./exp_1_to_1/dataset1_gt.csv --strict_ratio
+   ```
+2. **實際跑完 Dataset 2 三批合併同池推論（保留全樣本 `anomaly_score`）**：
+   ```bash
+   # 開跑前請先以 df -h 確認硬碟空間
+   nohup bash run_inside_muscv2.sh ./exp_25_to_1/images > run_dataset2.log 2>&1 &
+   ```
+3. **套用 Dataset 1 通用門檻 $T_{\text{gen}}$ 輸出三組核心指標與 ROC 曲線圖**：
+   ```bash
+   python3 eval_dataset1.py \
+     --gt ./exp_25_to_1/dataset2_gt.csv \
+     --pred ./wafer_escape_results/inside_no_gt_muscv2_<Dataset2_TAG>/<時間戳>/escape_ranking_report.csv \
+     --fixed_threshold <填入階段二鎖定的 T_gen，例如 0.2690>
+   ```
+   > 一次產出：(1) **AUROC** 與 ROC 曲線圖（`dataset2_eval_roc_curve.png`，同時標註綠點理論最佳切點與紅菱形通用門檻落點）、(2) **ROC 最佳切點 Precision / Recall**、(3) **套用固定門檻 $T_{\text{gen}}$ 之 Precision / Recall** 及兩者落差（$\Delta P, \Delta R$），並匯出 `dataset2_eval_summary.csv` 與 `dataset2_eval_detail.csv`。
+
+#### 選用工具：純瑕疵無框原圖回溯收集
+* 若需將確認瑕疵原圖獨立匯出給其他模型或人工複檢，可隨時執行 `python3 export_clean_defects.py`（依 `master_gt.csv`）或 `python3 collect_top5_dataset2.py`（直接從 Top 5% 畫框夾回溯）。
 
 ---
 
-### 3. 重點腳本補充說明
+### 3. 核心腳本參數補充說明
 
-* **`eval_dataset1.py`**：
-  * 自動剝除路徑、子資料夾連接符（`__`）與副檔名，確保 100% 檔名對齊。
-  * 對齊 MuSc-V2 原論文 Sec. IV-A2，同時輸出 **Best Accuracy**、**AUROC-cls**、**AP-cls**、**F1-max-cls**，以及「**套用全體統一最佳切點**」與「**各批次獨立最佳切點**」兩組各批次 Accuracy 報表。
-  * 輸出 `dataset1_eval_detail.csv` 記錄每張圖的分數與對錯（`pred_acc`, `correct_acc`, `pred_f1max`, `correct_f1max`），方便快速追查 FP 與 FN。
+* **`sample_experiment.py` 常用參數**：
+  * `--mode`：支援 `1_to_1`（Dataset 1）、`25_to_1`（Dataset 2，預設）、`7_to_3`、`100_normal_each`、`dataset2_all_defects`。
+  * `--exclude_gt <CSV>`：排除指定答案卷內已出現的圖片（例如抽 Dataset 2 時排除 Dataset 1）。
+  * `--strict_ratio`：搭配 `25_to_1` 等比例模式使用；當某批正常品不足 25 倍時，預設保留全瑕疵並全收正常品，加上此旗標則會下修瑕疵數以嚴格維持 25:1。
+  * `--seed` / `--output_dir`：固定隨機種子（預設 `42`）與自訂輸出資料夾名稱。
+* **`eval_dataset1.py` 常用參數**：
+  * `--gt <CSV>` / `--pred <CSV>`：分別指定答案卷（`dataset1_gt.csv` 或 `dataset2_gt.csv`）與 MuSc-V2 產出的 `escape_ranking_report.csv`。
+  * `--fixed_threshold <FLOAT>`：傳入 Dataset 1 鎖定的通用門檻 $T_{\text{gen}}$，直接於 Dataset 2 進行不看答案的固定門檻評估，並在 ROC 圖上標示落點。
+  * `--score_col` / `--out_prefix` / `--plot_title`：自訂分數欄位（預設 `Max_Score`）、輸出檔名前綴與 ROC 圖標題。
+  * 除核心三指標外，亦會同步列出 **F1-max**（對齊 MuSc-V2 原論文 Sec. IV-A2）、**Best Accuracy** 及 **各批次獨立統計** 作為輔助參考。
 * **`collect_top5_dataset2.py`**：
   * **0 外部套件相依**（僅使用 Python 內建 `os`, `re`, `csv`, `shutil`），在無 `pandas` 的環境也能直接執行。
   * 自動以 `boxed_dir` 路徑最後 3 層作為獨立輸出目錄名稱，每次收集的圖片與 `dataset2_top5_manifest.csv` 皆獨立保存，不會互相覆蓋。
-* **`sample_experiment.py`**：
-  * 內建 4 種實驗預設模式（`1_to_1`、`7_to_3`、`100_normal_each`、`dataset2_all_defects`），固定 `RANDOM_SEED = 42` 確保抽樣結果可重現，且皆從 `RAW_DIRS` 複製無框原圖。
 
 ---
 
