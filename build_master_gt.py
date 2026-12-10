@@ -33,16 +33,22 @@ VALID_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 # ==========================================
 # 2. 核心工具函式
 # ==========================================
-def list_image_files(folder: str) -> list:
-    """掃描資料夾內所有圖片（含子資料夾），回傳檔名清單"""
-    if not folder or not os.path.exists(folder):
+def list_image_files(folders) -> list:
+    """掃描單一或多個資料夾內所有圖片（含子資料夾），回傳檔名清單"""
+    if not folders:
         return []
+    if isinstance(folders, str):
+        folders = [folders]
+
     files = []
-    for root, _, filenames in os.walk(folder):
-        for fname in filenames:
-            ext = os.path.splitext(fname)[1].lower()
-            if ext in VALID_EXTS:
-                files.append(fname)
+    for folder in folders:
+        if not folder or not os.path.exists(folder):
+            print(f"⚠️ [警告] 找不到資料夾：{folder}")
+            continue
+        for root, _, filenames in os.walk(folder):
+            for fname in filenames:
+                if os.path.splitext(fname)[1].lower() in VALID_EXTS:
+                    files.append(fname)
     return files
 
 

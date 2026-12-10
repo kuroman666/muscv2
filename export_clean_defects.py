@@ -15,17 +15,19 @@ df = pd.read_csv(MASTER_GT_CSV)
 df["engineer_confirmed"] = pd.to_numeric(df["engineer_confirmed"], errors="coerce").fillna(0).astype(int)
 valid_df = df[df["engineer_confirmed"] == 1]
 
-for batch, raw_dir in RAW_DIRS.items():
-    if not os.path.exists(raw_dir):
-        print(f"⚠️ 找不到原始資料夾：{raw_dir}")
-        continue
+for batch, raw_dirs in RAW_DIRS.items():
+    if isinstance(raw_dirs, str):
+        raw_dirs = [raw_dirs]
 
-    # 建立 {乾淨原檔名: 原始圖檔完整路徑}
     raw_map = {}
-    for root, _, files in os.walk(raw_dir):
-        for f in files:
-            if os.path.splitext(f)[1].lower() in VALID_EXTS:
-                raw_map[os.path.splitext(f)[0]] = os.path.join(root, f)
+    for raw_dir in raw_dirs:
+        if not os.path.exists(raw_dir):
+            print(f"⚠️ 找不到原始資料夾：{raw_dir}")
+            continue
+        for root, _, files in os.walk(raw_dir):
+            for f in files:
+                if os.path.splitext(f)[1].lower() in VALID_EXTS:
+                    raw_map[os.path.splitext(f)[0]] = os.path.join(root, f)
 
     out_batch_dir = os.path.join(OUTPUT_DIR, batch)
     os.makedirs(out_batch_dir, exist_ok=True)

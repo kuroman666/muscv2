@@ -17,17 +17,21 @@ VALID_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 # ==========================================
 # 2. 計算邏輯
 # ==========================================
-def count_images(folder: str) -> int:
-    """計算資料夾內（含子資料夾）所有圖片總張數"""
-    if not os.path.exists(folder):
-        print(f"⚠️  [警告] 找不到資料夾：{folder}")
-        return 0
-    count = 0
-    for _, _, files in os.walk(folder):
-        for f in files:
-            if os.path.splitext(f)[1].lower() in VALID_EXTS:
-                count += 1
-    return count
+def count_images(folders) -> int:
+    """計算單一或多個資料夾內（含子資料夾）不重複圖片總張數"""
+    if isinstance(folders, str):
+        folders = [folders]
+
+    stems = set()
+    for folder in folders:
+        if not folder or not os.path.exists(folder):
+            print(f"⚠️ [警告] 找不到資料夾：{folder}")
+            continue
+        for _, _, files in os.walk(folder):
+            for f in files:
+                if os.path.splitext(f)[1].lower() in VALID_EXTS:
+                    stems.add(os.path.splitext(f)[0])
+    return len(stems)
 
 
 def make_row(batch_name: str, total: int, defect: int) -> dict:
