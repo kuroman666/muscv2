@@ -20,7 +20,7 @@
 * **智慧解析度防呆切塊與 Docker cgroup 記憶體感知**：
   * 自動偵測圖片解析度：廠內大圖（$\ge 1536\text{px}$，如 $4096 \times 4096$、$5000 \times 5000$）自動切為 $512 \times 512$（重疊 $64\text{px}$ / $12.5\%$）並跳過純黑背景塊；廠外公開集（$< 1536\text{px}$）自動維持整張原圖推論。
   * 自動同時偵測實體主機與 Docker cgroup (v1/v2) 記憶體上限，安全切換單次 Forward 全層收集（4 倍提速）或單層串流模式。
-* **CSV 自動化比對、母體維護、原圖收集與抽樣評估工具組**：內建 9 支獨立 Python 腳本（`build_master_gt.py`、`recalc_metrics.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`build_dataset3_chipping.py`、`make_dataset1_gt.py`、`eval_dataset1.py`、`export_clean_defects.py`、`collect_top5_dataset2.py`），全面支援同批次多資料夾（`RAW_DIRS` List）掃描，完整涵蓋 Dataset 1（1:1 鎖定通用門檻）、Dataset 2（全瑕疵 + 25:1 實測、AUROC、ROC 最佳切點與固定門檻驗證）與 Dataset 3（Chipping 細小瑕疵擴充集檢出與排名驗證）工作流（詳見[第六節](#六自動化評估母體維護與資料集建置工具組csv-流程)）。
+* **CSV 自動化比對、母體維護、抽樣評估與雙模型簡報視覺化工具組**：內建 12 支獨立 Python 腳本（含母體與抽樣工具 `build_master_gt.py`、`recalc_metrics.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`build_dataset3_chipping.py`、`make_dataset1_gt.py`、`eval_dataset1.py`、`export_clean_defects.py`、`collect_top5_dataset2.py`，以及月會簡報專用視覺化腳本 `plot_dataset1_eval.py`、`eval_and_plot_dataset2.py`、`eval_and_zoom_dataset3.py`），全面支援同批次多資料夾（`RAW_DIRS` List）掃描與 FoundAD vs. MuSc-V2 雙模型對照繪圖，完整涵蓋 Dataset 1（1:1 鎖定單一門檻）、Dataset 2（4,705 張 25:1 固定門檻與固定複檢量 5% / 10% 評估）與 Dataset 3（Chipping 細小瑕疵擴充集檢出與局部放大定位）工作流（詳見[第六節](#六自動化評估母體維護與雙模型簡報視覺化工具組csv-流程)）。
 
 ---
 
@@ -30,7 +30,7 @@
    ```bash
    conda activate muscv2
    ```
-   > 若使用第六節的自動化評估腳本，請確認環境已安裝 `pandas`、`scikit-learn` 與 `matplotlib`（`eval_dataset1.py` 內建 `matplotlib.use("Agg")`，可在無螢幕的 Linux / Docker 直接存圖；`collect_top5_dataset2.py` 則採純 Python 內建套件，無需額外安裝）。
+   > 若使用第六節的自動化評估與視覺化腳本，請確認環境已安裝 `pandas`、`scikit-learn`、`matplotlib` 與 `opencv-python`（所有繪圖腳本皆內建 `matplotlib.use("Agg")` 與全英文圖表標籤，可在無螢幕的 Linux / Docker 容器直接離線存圖且不出現中文亂碼方框；`collect_top5_dataset2.py` 則採純 Python 內建套件，無需額外安裝）。
 2. **離線預訓練權重放置位置（公司無外網環境必看）**：
    腳本具備離線權重自動搜尋機制（`--ckpt auto`），會依序掃描以下路徑中的 `.pth` / `.pt` / `.bin` 權重檔（優先匹配 `dinov2_vitl14` → `dinov3` → `dinov2`）：
    * `./dinov2_vitl14_pretrain.pth`（直接放在專案根目錄最方便）
@@ -139,7 +139,7 @@ bash split_dataset_muscv2.sh /workspace/dataset_use/W639/TMQB28/other_status 160
 # 接著依終端機提示直接排隊推論：
 nohup bash run_inside_muscv2.sh ./datasets/split_W639_TMQB28_other_status/part_* > run_split.log 2>&1 &
 ```
-> **分包後合併報表**：若需將各 `part_*` 產出的 `escape_ranking_report.csv` 合併再丟進 `eval_dataset1.py`，可執行：
+> **分包後合併報表**：若需將各 `part_*` 產出的 `escape_ranking_report.csv` 合併再丟進評估腳本，可執行：
 > ```bash
 > awk 'FNR==1 && NR!=1 {next} {print}' \
 >   ./wafer_escape_results/inside_no_gt_muscv2_*part_*/*/escape_ranking_report.csv \
@@ -163,30 +163,39 @@ tail -f outside_test_YDFID-2.log
 
 ## 四、Output 資料夾結構與輸出檔案說明
 
-### 1. 廠內實機測試輸出結構（`./wafer_escape_results/`）
+### 1. 廠內實機測試輸出結構（`./wafer_escape_results/` 與 `./fab_slide_figures/`）
 
 ```text
 MuSc-V2/
-└── wafer_escape_results/
-    ├── latest_inside_muscv2_summary.txt          # [總表] 最新多盲池統計總結 (TXT)
-    ├── latest_inside_muscv2_summary.csv          # [總表] 最新多盲池統計總結 (CSV)
-    ├── latest_mem_monitor_inside.log             # [監控] 最新每秒 RAM / GPU VRAM 消耗紀錄
-    ├── mask_configs/                             # [Mask 設定] 各資料夾專屬的 Mask .env 設定檔
-    │   └── mask_<UNIQUE_TAG>.env
-    ├── mask_preview_test/                        # [預覽] test_mask_muscv2.sh 產出的圓形 Mask 對照圖
-    │   └── <YYYYMMDD_HHMMSS>/mask_preview/preview_*.png
-    └── inside_no_gt_muscv2_<UNIQUE_TAG>/
-        ├── latest_log.txt                        # 該盲池最新完整終端機日誌
-        └── <YYYYMMDD_HHMMSS>/                    # 每次執行的獨立時間戳記目錄（不互相覆蓋）
-            ├── log.txt                           # 本次執行完整日誌與耗時統計
-            ├── tile_manifest.json                # 切塊座標、對齊旋轉角與圓心幾何快取紀錄
-            ├── escape_ranking_report.txt         # [核心報表] 全盲池由高至低異常分數排名 (含門檻統計)
-            ├── escape_ranking_report.csv         # [核心報表] CSV 格式完整分數明細 (含 Raw 與 Filtered 分數)
-            ├── amap_npy/                         # [熱力圖矩陣] 僅儲存判定為異常的原圖方向 .npy
-            └── anomaly_images/                   # [異常視覺化] 僅輸出符合門檻的異常晶圓（皆已逆轉回原圖角度）
-                ├── Rank001_Score0.4120_Box02_wafer_005.png   # 三合一對照圖 (原圖 | 熱力疊圖 | 紅框定位)
-                └── full_res_bbox_only/
-                    └── Rank001_Score0.4120_Box02_wafer_005.png # 1:1 原生解析度純紅框標註圖
+├── wafer_escape_results/
+│   ├── latest_inside_muscv2_summary.txt          # [總表] 最新多盲池統計總結 (TXT)
+│   ├── latest_inside_muscv2_summary.csv          # [總表] 最新多盲池統計總結 (CSV)
+│   ├── latest_mem_monitor_inside.log             # [監控] 最新每秒 RAM / GPU VRAM 消耗紀錄
+│   ├── mask_configs/                             # [Mask 設定] 各資料夾專屬的 Mask .env 設定檔
+│   │   └── mask_<UNIQUE_TAG>.env
+│   ├── mask_preview_test/                        # [預覽] test_mask_muscv2.sh 產出的圓形 Mask 對照圖
+│   │   └── <YYYYMMDD_HHMMSS>/mask_preview/preview_*.png
+│   └── inside_no_gt_muscv2_<UNIQUE_TAG>/
+│       ├── latest_log.txt                        # 該盲池最新完整終端機日誌
+│       └── <YYYYMMDD_HHMMSS>/                    # 每次執行的獨立時間戳記目錄（不互相覆蓋）
+│           ├── log.txt                           # 本次執行完整日誌與耗時統計
+│           ├── tile_manifest.json                # 切塊座標、對齊旋轉角與圓心幾何快取紀錄
+│           ├── escape_ranking_report.txt         # [核心報表] 全盲池由高至低異常分數排名 (含門檻統計)
+│           ├── escape_ranking_report.csv         # [核心報表] CSV 格式完整分數明細 (含 Raw 與 Filtered 分數)
+│           ├── amap_npy/                         # [熱力圖矩陣] 僅儲存判定為異常的原圖方向 .npy
+│           └── anomaly_images/                   # [異常視覺化] 僅輸出符合門檻的異常晶圓（皆已逆轉回原圖角度）
+│               ├── Rank001_Score0.4120_Box02_wafer_005.png   # 三合一對照圖 (原圖 | 熱力疊圖 | 紅框定位)
+│               └── full_res_bbox_only/
+│                   └── Rank001_Score0.4120_Box02_wafer_005.png # 1:1 原生解析度純紅框標註圖
+└── fab_slide_figures/                            # [簡報產圖] 第六節階段五視覺化腳本統一輸出目錄 (300 DPI PNG / CSV)
+    ├── fig_page4_chipping_sample.png             # Page 4：Chipping 原圖＋局部放大範例
+    ├── fig_page5_d1_roc_compare.png              # Page 5：Dataset 1 雙模型 ROC 曲線疊圖
+    ├── fig_page6_d1_score_dist.png               # Page 6：Dataset 1 正常 vs. 瑕疵分數分佈圖
+    ├── fig_page7_d2_recall_curve_full.png        # Page 7：Dataset 2 複檢比例 vs. Recall 曲線 (0–100%)
+    ├── fig_page7_d2_recall_curve_zoom30.png      # Page 7：Dataset 2 複檢比例 vs. Recall 曲線放大版 (0–30%)
+    ├── fig_page8_d3_chipping_zoom.png            # Page 8：Dataset 3 Chipping 四合一局部放大定位圖
+    ├── dataset2_slide7_summary.csv               # Page 7：老師指定兩組四欄數據彙整表
+    └── dataset2_musc_top5_caught_defects.csv     # Page 7：MuSc-V2 前 5% 抓漏成功瑕疵清單
 ```
 
 ### 2. 廠外公開資料集輸出結構（`./output/`）
@@ -220,11 +229,13 @@ MuSc-V2/
 
 ---
 
-## 六、自動化評估、母體維護與資料集建置工具組（CSV 流程）
+## 六、自動化評估、母體維護與雙模型簡報視覺化工具組（CSV 流程）
 
-為解決廠內長檔名人工核對容易出錯的問題，並對齊 **「Dataset 1 鎖定產線通用門檻 $T_{\text{gen}}$ → Dataset 2（全瑕疵 + 25:1）獨立驗證三組核心指標 → Dataset 3（Chipping 細小瑕疵擴充集）單一缺陷檢出與排名驗證」** 的評估標準，本專案提供 9 支獨立 Python 自動化腳本，透過 CSV 串聯完整實驗閉環。
+為解決廠內長檔名人工核對容易出錯的問題，並對齊 **「Dataset 1 鎖定單一門檻 $T_{\text{gen}}$ → Dataset 2（4,705 張 25:1）固定門檻部署成效與固定複檢量（5% / 10%）雙模型公平對比 → Dataset 3（Chipping 細小瑕疵擴充集）單一缺陷檢出與局部放大定位」** 的月會評估標準，本專案提供 12 支獨立 Python 自動化腳本，透過 CSV 串聯完整實驗與簡報產圖閉環。
 
-> **多資料夾支援**：`build_master_gt.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`build_dataset3_chipping.py`、`export_clean_defects.py` 的 `RAW_DIRS` / `raw_dir` 皆同時支援**單一字串**或**多個資料夾路徑的 List**，會自動遞迴掃描並依檔名去重。
+> **多資料夾與多檔支援**：
+> * `build_master_gt.py`、`calc_batch_distribution.py`、`sample_experiment.py`、`build_dataset3_chipping.py`、`export_clean_defects.py` 的 `RAW_DIRS` / `raw_dir` 皆同時支援**單一字串**或**多個資料夾路徑的 List**，會自動遞迴掃描並依檔名去重。
+> * `plot_dataset1_eval.py` 與 `eval_and_plot_dataset2.py` 支援 `--foundad_csv` / `--musc_csv` 一次傳入**多份 CSV（空白隔開自動合併）**，並優先抓取晶圓 Lot.Slot ID（如 `L19R85.05`）比對，避免不同模型前後綴差異造成漏配。
 
 ### 1. 全工具用途與輸入／輸出對照
 
@@ -236,7 +247,10 @@ MuSc-V2/
 | `sample_experiment.py` | **Dataset 1 & 2 自動化抽樣建集（核心）**：依 `master_gt.csv` 與 `ACTIVE_MODE` 執行 Uniform Sampling，支援 `1_to_1`（Dataset 1）與 `dataset2_25_to_1`（Dataset 2：全瑕疵 + 25 倍正常品，不足批次原資料集全下），並印出各批次與整體最終比例表 | `master_gt.csv` + 各批 `RAW_DIRS` | `exp_<MODE>/images/`、`dataset1_gt.csv` 或 `dataset2_gt.csv` |
 | `build_dataset3_chipping.py` | **Dataset 3 細小瑕疵擴充建集**：納入 W649 Chipping 瑕疵（1 張）並自動排除已知瑕疵，從 W639 / W642 / W646 抽出 8 / 9 / 8 張正常品組成 26 張盲池 | `master_gt.csv` + `W649_CHIPPING_PATH` + 各批 `RAW_DIRS` | `exp_dataset3_chipping/images/`、`dataset3_gt.csv` |
 | `make_dataset1_gt.py` | **手動資料夾掃描（選用）**：若 Dataset 1 為人工手動分好 `Defect/` 與 `Normal/` 資料夾，直接掃描產出答案卷 | `Dataset1_28Layer/<Batch>/{Defect,Normal}` | `dataset1_gt.csv` |
-| `eval_dataset1.py` | **Dataset 1 & 2 統一評估腳本（核心）**：讀取 `escape_ranking_report.csv` 與答案卷，輸出 **AUROC**、**ROC 最佳切點（Youden's J）P/R**、**套用 `--fixed_threshold` 通用門檻 P/R** 與泛化落差，並自動繪製 ROC 曲線圖 | `dataset1_gt.csv` / `dataset2_gt.csv` + `escape_ranking_report.csv` | `*_eval_summary.csv`、`*_eval_detail.csv`、`*_eval_roc_curve.png` |
+| `eval_dataset1.py` | **單模型指標評估腳本**：讀取 `escape_ranking_report.csv` 與答案卷，輸出 **AUROC**、**ROC 最佳切點（Youden's J）P/R**、**套用 `--fixed_threshold` 固定門檻 P/R** 與各批獨立統計 | `dataset1_gt.csv` / `dataset2_gt.csv` + `escape_ranking_report.csv` | `*_eval_summary.csv`、`*_eval_detail.csv`、`*_eval_roc_curve.png` |
+| `plot_dataset1_eval.py` | **簡報 Page 5 & 6 雙模型視覺化**：核對 FoundAD vs. MuSc-V2 Dataset 1 指標，繪製 ROC 曲線疊圖（標註單一門檻操作點）與正常／瑕疵分數分佈對照圖 | `dataset1_gt.csv` + `--musc_csv` + `--foundad_csv`（選填，支援多檔） | `fig_page5_d1_roc_compare.png`、`fig_page6_d1_score_dist.png` |
+| `eval_and_plot_dataset2.py` | **簡報 Page 7 雙模型評估與曲線（核心）**：計算兩組四欄數據（固定門檻 Recall 與挑出比例 + 固定複檢量 Top 5% / 10% Recall），繪製複檢比例 vs. Recall 曲線（含 5% / 10% 垂直參考線） | `dataset2_gt.csv` + `--musc_csv` + `--foundad_csv`（選填，支援多檔與 `.txt`） | `dataset2_slide7_summary.csv`、`dataset2_musc_top5_caught_defects.csv`、`fig_page7_d2_recall_curve_full.png`、`fig_page7_d2_recall_curve_zoom30.png` |
+| `eval_and_zoom_dataset3.py` | **簡報 Page 4 & 8 Chipping 排名與局部放大**：計算 Chipping 是否檢出、Score 與全池排名（Rank / 26），並產出原圖＋局部放大圖與四合一熱力定位放大圖 | `dataset3_gt.csv` + `--pred` + `--orig_img` + `--amap_npy`（選填 `--cx --cy`） | `fig_page4_chipping_sample.png`、`fig_page8_d3_chipping_zoom.png` |
 | `export_clean_defects.py` | **純瑕疵原圖匯出（選用）**：依 `master_gt.csv` 匯出工程師確認之純瑕疵無框原圖（按批次分夾） | `master_gt.csv` + 各批 `RAW_DIRS` | `Dataset2_clean_defects/<Batch>/` |
 | `collect_top5_dataset2.py` | **純內建套件原圖回溯（選用）**：無需安裝 `pandas`，直接從 Top 5% 畫框資料夾剝前綴回溯複製無框原圖 | 各批 `raw_dir`、`boxed_dir` | `Dataset2_top5_clean/<最後3層路徑>/` + 清單 CSV |
 
@@ -253,7 +267,7 @@ MuSc-V2/
    python3 calc_batch_distribution.py   # 確認各批正常品總數是否足夠 25:1 抽樣
    ```
 
-#### 階段二：Dataset 1（28 Layer 1:1 驗證集）— 鎖定產線通用門檻 $T_{\text{gen}}$
+#### 階段二：Dataset 1（28 Layer 1:1 驗證集）— 鎖定單一門檻 $T_{\text{gen}}$
 1. **抽樣建集（30 張，各批 5 瑕疵 + 5 正常）**：
    將 `sample_experiment.py` 中的 `ACTIVE_MODE` 設為 `"1_to_1"` 後執行：
    ```bash
@@ -265,15 +279,15 @@ MuSc-V2/
    bash test_mask_muscv2.sh ./exp_1_to_1/images
    bash run_inside_muscv2.sh ./exp_1_to_1/images
    ```
-3. **計算 Dataset 1 指標並鎖定通用門檻 $T_{\text{gen}}$**：
+3. **計算 Dataset 1 指標並鎖定單一門檻 $T_{\text{gen}}$**：
    ```bash
    python3 eval_dataset1.py \
-     --gt ./exp_1_to_1/dataset1_gt.csv \
-     --pred ./wafer_escape_results/inside_no_gt_muscv2_<Dataset1_TAG>/<時間戳>/escape_ranking_report.csv
+     --gt "./exp_1_to_1/dataset1_gt.csv" \
+     --pred "./wafer_escape_results/inside_no_gt_muscv2_<Dataset1_TAG>/<時間戳>/escape_ranking_report.csv"
    ```
-   > 執行完畢後，記錄終端機印出的 **ROC 最佳門檻（`T_gen`）**，供階段三與階段四原封不動套用。
+   > 執行完畢後，記錄終端機印出的 **ROC 最佳門檻（`T_gen`，如 `0.2690`）**，供階段三、四、五原封不動套用。
 
-#### 階段三：Dataset 2（28 Layer 全瑕疵 + 25:1 測試集）— 獨立驗證與對齊 FoundAD
+#### 階段三：Dataset 2（28 Layer 全瑕疵 + 25:1 測試集，共 4,705 張）— 推論
 1. **抽樣建集（全確認瑕疵 + 25 倍正常品；不足 25 倍的批次自動原資料集全下）**：
    將 `sample_experiment.py` 中的 `ACTIVE_MODE` 改為 `"dataset2_25_to_1"` 後執行：
    ```bash
@@ -286,46 +300,60 @@ MuSc-V2/
    bash test_mask_muscv2.sh ./exp_dataset2_25_to_1/images
    nohup bash run_inside_muscv2.sh ./exp_dataset2_25_to_1/images > run_dataset2.log 2>&1 &
    ```
-3. **套用 Dataset 1 通用門檻 $T_{\text{gen}}$ 輸出三組核心指標與 ROC 曲線圖**：
-   ```bash
-   python3 eval_dataset1.py \
-     --gt ./exp_dataset2_25_to_1/dataset2_gt.csv \
-     --pred ./wafer_escape_results/inside_no_gt_muscv2_<Dataset2_TAG>/<時間戳>/escape_ranking_report.csv \
-     --fixed_threshold <填入階段二鎖定的 T_gen，例如 0.2690>
-   ```
-   > 一次產出：(1) **AUROC** 與 ROC 曲線圖（`dataset2_eval_roc_curve.png`，同時標註綠點理論最佳切點與紅菱形通用門檻落點）、(2) **ROC 最佳切點 Precision / Recall**、(3) **套用固定門檻 $T_{\text{gen}}$ 之 Precision / Recall** 及兩者落差（$\Delta P, \Delta R$），並匯出 `dataset2_eval_summary.csv` 與 `dataset2_eval_detail.csv`。
 
-#### 階段四：Dataset 3（Chipping 細小瑕疵擴充集，共 26 張）— 單一缺陷檢出與排名驗證
+#### 階段四：Dataset 3（Chipping 細小瑕疵擴充集，共 26 張）— 推論
 1. **建置 26 張擴充盲池（1 張 W649 Chipping + W639/W642/W646 各抽 8/9/8 張正常品）**：
    設定好 `build_dataset3_chipping.py` 內的 `W649_CHIPPING_PATH` 與 `RAW_DIRS` 後執行：
    ```bash
    python3 build_dataset3_chipping.py
    ```
    > 產出 `./exp_dataset3_chipping/images/` 與 `./exp_dataset3_chipping/dataset3_gt.csv`。
-2. **確認 Mask 並執行推論（建議加 `--top_k 5` 確保產出三合一視覺化圖）**：
+2. **確認 Mask 並執行推論（建議加 `--top_k 5` 確保產出三合一視覺化圖與 `.npy` 熱力圖）**：
    ```bash
    bash test_mask_muscv2.sh ./exp_dataset3_chipping/images
    bash run_inside_muscv2.sh ./exp_dataset3_chipping/images --top_k 5
    ```
    > 若微細 Chipping 區域遭形態學開運算濾除，可於 `run_inside_muscv2.sh` 將 `SPECKLE_FILTER_RATIO` 調降至 `0.003` 或 `0` 再重跑。
-3. **一鍵查詢是否檢出（對照 $T_{\text{gen}}$）、Anomaly Score 與全池排名（Rank / 26）**：
+
+#### 階段五：月會簡報雙模型（FoundAD vs. MuSc-V2）評估與視覺化產圖
+所有視覺化腳本皆採離線無螢幕 `Agg` 模式、全英文圖表標籤，統一輸出 300 DPI 高解析度圖檔至 `./fab_slide_figures/`（**執行時所有路徑務必以雙引號 `""` 包覆，避免路徑含括號或空白導致 Bash 語法錯誤**）：
+
+1. **Page 5（ROC 曲線疊圖）& Page 6（Dataset 1 分數分佈圖）**：
    ```bash
-   python3 -c "
-   import glob, os, pandas as pd
-   pred_path = sorted(glob.glob('./wafer_escape_results/inside_no_gt_muscv2_*dataset3*/*/escape_ranking_report.csv'), key=os.path.getmtime)[-1]
-   gt = pd.read_csv('./exp_dataset3_chipping/dataset3_gt.csv')
-   pred = pd.read_csv(pred_path)
-   stem = lambda s: os.path.splitext(os.path.basename(str(s)).split('__')[-1])[0]
-   gt['key'], pred['key'] = gt['filename'].apply(stem), pred['Original_Filename'].apply(stem)
-   pred = pred.sort_values('Max_Score', ascending=False).reset_index(drop=True)
-   pred['Actual_Rank'] = pred.index + 1
-   res = pd.merge(gt[gt['gt_label'] == 1], pred, on='key', how='left')
-   T_GEN = 0.2690
-   for _, r in res.iterrows():
-       print(f\"{r['filename']} | 檢出={r['Max_Score'] >= T_GEN} | Score={r['Max_Score']:.4f} | Rank={int(r['Actual_Rank'])}/{len(pred)}\")
-   "
+   python3 plot_dataset1_eval.py \
+     --gt "./exp_1_to_1/dataset1_gt.csv" \
+     --musc_csv "./wafer_escape_results/inside_no_gt_muscv2_<D1_TAG>/<時間戳>/escape_ranking_report.csv" \
+     --foundad_csv "<FoundAD_D1分數CSV路徑1>" "<FoundAD_D1分數CSV路徑2>" \
+     --out_dir "./fab_slide_figures"
    ```
-   > 執行後可同時從該時間戳目錄的 `anomaly_images/` 取得 Chipping 的原圖 / 熱力疊圖 / 紅框三合一視覺化結果。
+   > * 若暫無 FoundAD 分數 CSV，直接省略 `--foundad_csv` 即可先出 MuSc-V2 單模型圖；若 FoundAD 分數分散於多個資料夾（如瑕疵／正常或三批分開），以空白隔開全部傳入即可自動合併。
+   > * **產出**：`fig_page5_d1_roc_compare.png`（貼 Page 5）、`fig_page6_d1_score_dist.png`（貼 Page 6）。
+
+2. **Page 7（Dataset 2 兩組四欄數據 ＋ 複檢比例 vs. Recall 曲線）**：
+   ```bash
+   python3 eval_and_plot_dataset2.py \
+     --gt "./exp_dataset2_25_to_1/dataset2_gt.csv" \
+     --musc_csv "./wafer_escape_results/inside_no_gt_muscv2_<D2_TAG>/<時間戳>/escape_ranking_report.csv" \
+     --foundad_csv "<FoundAD_D2_4705張分數CSV路徑>" \
+     --out_dir "./fab_slide_figures"
+   ```
+   > * **產出**：
+   >   * 終端機直接印出 Page 7 表格 4 欄數據並存為 `dataset2_slide7_summary.csv`（① 固定門檻 Recall `TP/201`、② 固定門檻挑出比例 `N/4,705`、③ `Recall @ 挑出 5% (235 張)`、④ `Recall @ 挑出 10% (471 張)`）。
+   >   * `dataset2_musc_top5_caught_defects.csv`：MuSc-V2 前 5% 抓漏成功清單（方便直接去 `anomaly_images/` 挑選三合一案例圖）。
+   >   * `fig_page7_d2_recall_curve_full.png`（0%–100% 完整曲線）與 `fig_page7_d2_recall_curve_zoom30.png`（0%–30% 局部放大版，貼 Page 7 閱讀 5% / 10% 差異最清晰）。
+
+3. **Page 4 & Page 8（Dataset 3 Chipping 檢出排名 ＋ 局部放大定位圖）**：
+   ```bash
+   python3 eval_and_zoom_dataset3.py \
+     --gt "./exp_dataset3_chipping/dataset3_gt.csv" \
+     --pred "./wafer_escape_results/inside_no_gt_muscv2_<D3_TAG>/<時間戳>/escape_ranking_report.csv" \
+     --orig_img "<W649_Chipping原圖路徑>" \
+     --amap_npy "./wafer_escape_results/inside_no_gt_muscv2_<D3_TAG>/<時間戳>/amap_npy/<Chipping檔名>.npy" \
+     --crop_size 512 \
+     --out_dir "./fab_slide_figures"
+   ```
+   > * 若熱力圖最高點並非真實 Chipping 位置，可加上 `--cx <X像素> --cy <Y像素>` 手動指定放大中心對準真實崩角。
+   > * **產出**：終端機印出 Page 8 表格數值（是否檢出、Anomaly Score、Rank / 26），以及 `fig_page4_chipping_sample.png`（貼 Page 4 右下）與 `fig_page8_d3_chipping_zoom.png`（貼 Page 8 四合一局部放大圖）。
 
 #### 選用工具：純瑕疵無框原圖回溯收集
 * 若需將確認瑕疵原圖獨立匯出給其他模型或人工複檢，可隨時執行 `python3 export_clean_defects.py`（依 `master_gt.csv`）或 `python3 collect_top5_dataset2.py`（直接從 Top 5% 畫框夾回溯）。
@@ -343,9 +371,11 @@ MuSc-V2/
   * `NORMAL_SAMPLE_PLAN`：預設從 W639 / W642 / W646 正常池各抽出 `8 / 9 / 8` 張（共 25 張，自動排除 `master_gt.csv` 已知瑕疵與隱藏檔）。
 * **`eval_dataset1.py` 指令列參數**：
   * `--gt <CSV>` / `--pred <CSV>`：分別指定答案卷（`dataset1_gt.csv` 或 `dataset2_gt.csv`）與 MuSc-V2 產出的 `escape_ranking_report.csv`。
-  * `--fixed_threshold <FLOAT>`：傳入 Dataset 1 鎖定的通用門檻 $T_{\text{gen}}$，直接於 Dataset 2 進行不看答案的固定門檻評估，計算 $\Delta P / \Delta R$ 並在 ROC 圖上標示紅菱形落點。
+  * `--fixed_threshold <FLOAT>`：傳入 Dataset 1 鎖定的單一門檻 $T_{\text{gen}}$，直接於 Dataset 2 進行不看答案的固定門檻評估，計算 $\Delta P / \Delta R$ 並在 ROC 圖上標示紅菱形落點。
   * `--out_prefix <STR>`：自訂輸出檔名前綴（預設自動依 `--gt` 命名，例如 `dataset1_eval` / `dataset2_eval`）。
-  * 除核心三指標外，亦會同步列出 **F1-max**（對齊 MuSc-V2 原論文 Sec. IV-A2）、**AP** 及 **各批次獨立統計** 作為輔助參考。
+* **`plot_dataset1_eval.py` & `eval_and_plot_dataset2.py` 預設門檻**：
+  * 預設 `--musc_thr 0.2690`、`--foundad_thr 0.157908`，可依需求透過指令列覆蓋。
+  * `eval_and_plot_dataset2.py` 亦支援直接傳入 `escape_ranking_report.txt`（若 `.csv` 遺失可自動解析檔名與分數）。
 * **`collect_top5_dataset2.py`**：
   * **0 外部套件相依**（僅使用 Python 內建 `os`, `re`, `csv`, `shutil`），在無 `pandas` 的環境也能直接執行。
   * 自動以 `boxed_dir` 路徑最後 3 層作為獨立輸出目錄名稱，每次收集的圖片與 `dataset2_top5_manifest.csv` 皆獨立保存，不會互相覆蓋。
@@ -361,7 +391,7 @@ MuSc-V2/
 
 ### Q2：如果資料集裡正常圖跟瑕疵圖是 1:1（甚至 100% 都是瑕疵圖），MuSc-V2 還抓得到嗎？
 * **抓得到**。原論文（Sec. IV-D5, Fig. 10）已證實即使正常樣本降到 0 張，分割指標 AUROC 仍僅掉不到 $0.23\%$，因為每張工業影像仍有 $> 99\%$ 的像素是正常的。
-* 若為全瑕疵資料集且希望全部圖片都畫框輸出，執行 `run_inside_muscv2.sh` 時加上 `--all`（或 `--top_pct 100`）即可；若為 1:1 評估集，請交由 `eval_dataset1.py` 計算 AUROC / AP 並掃描最佳切點。
+* 若為全瑕疵資料集且希望全部圖片都畫框輸出，執行 `run_inside_muscv2.sh` 時加上 `--all`（或 `--top_pct 100`）即可；若為 1:1 評估集，請交由 `eval_dataset1.py` 或 `plot_dataset1_eval.py` 計算 AUROC / AP 並掃描最佳切點。
 
 ### Q3：為什麼 `anomaly_images/` 裡的 `Rank` 編號會跳號（例如輸出 5 張但排到 `Rank006`）？
 * **說明**：這是正常現象。檔名編號使用的是**全體分數排名（`rank_idx`）**，以便與 `escape_ranking_report.csv` 的 `Rank` 欄位 100% 對應。若某名次圖片雖然分數過門檻，但因異常區域過小被形態學濾波標記為 `PASS_NOISE_FILTERED` 而略過不輸出，該號碼就會跳過。若使用 `--top_k` 或 `--all` 模式，程式已內建保底畫框機制，不會漏畫。
@@ -397,7 +427,11 @@ MuSc-V2/
 * **解決方法**：先檢查並清除隱藏快取資料夾：
   ```bash
   # 列出資料夾內所有隱藏圖片
-  find /你的資料夾路徑 -type f \(-path '*/.*' -o -name '.*'\) \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.tif" \)
+  find /你的資料夾路徑 -type f \( -path '*/.*' -o -name '.*' \) \( -iname "*.png" -o -iname "*.jpg" -o -iname "*.tif" \)
   # 確認無誤後刪除 .ipynb_checkpoints
   find /你的資料夾路徑 -type d -name ".ipynb_checkpoints" -exec rm -rf {} +
   ```
+
+### Q12：執行視覺化腳本時遇到 Bash `syntax error near unexpected token '('` 或大量 GT 檔名未匹配？
+* **Bash 語法錯誤**：檔案路徑中含有括號或空白時，務必將每個路徑以雙引號 `""` 包覆，並確認反斜線 `\` 後面沒有多餘空白（或直接寫成單行指令）。
+* **GT 檔名大量未匹配**：請確認 `--gt` 傳入的 CSV 與模型實際推論的是同一批抽樣圖片；若模型輸出 CSV 路徑已含 `Defect` / `Normal` 資料夾階層，可直接由該 CSV 萃取對應 GT 再重跑。
