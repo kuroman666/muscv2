@@ -50,14 +50,17 @@ COLOR_GRID = "#E2E8F0"
 
 
 def extract_stem_key(val):
-    """統一檔名比對鍵：移除路徑、Rank 前綴、Batch__ 前綴與副檔名。"""
+    """優先抓取晶圓 Lot.Slot ID (如 L19R85.05)；若無則退回清理後的檔名。"""
     s = os.path.basename(str(val).strip())
-    # 移除 Rank001_Score0.3450_Box01_ 類前綴
+    # 優先比對晶圓 ID（例如 L19R85.05、L16T19.01）
+    m = re.search(r"([A-Za-z][A-Za-z0-9]{4}\.\d{2})", s)
+    if m:
+        return m.group(1).upper()
+    # 備案：移除常見前綴與 _OriginalCrop 後綴
     s = re.sub(r"^Rank\d+_Score[0-9.]+_Box\d+_", "", s)
-    # 移除 W639__ / W642__ 等批次前綴
-    if "__" in s:
-        s = s.split("__")[-1]
+    s = re.sub(r"^W\d{3}_{1,2}", "", s)
     stem = os.path.splitext(s)[0]
+    stem = re.sub(r"_OriginalCrop$", "", stem, flags=re.IGNORECASE)
     return stem
 
 
@@ -91,15 +94,21 @@ def load_gt(gt_path):
     return out
 
 
-def load_pred(pred_path, gt_df, model_name):
-    df = pd.read_csv(pred_path)
-    fname_col = find_col(df, ["Original_Filename", "filename", "image_name", "img_name", "file", "path", "image_path"], f"{model_name} 檔名")
-    score_col = find_col(df, ["Max_Score", "anomaly_score", "image_score", "score", "pred_score", "Filtered_Max_Score", "Raw_Max_Score"], f"{model_name} 分數")
+def load_pred(pred_paths, gt_df, model_name):
+    if isinstance(pred_paths, str):
+        pred_paths = [pred_paths]
 
-    pred = pd.DataFrame()
-    pred["key"] = df[fname_col].apply(extract_stem_key)
-    pred["score"] = pd.to_numeric(df[score_col], errors="coerce")
-    pred = pred.dropna(subset=["score"]).drop_duplicates(subset=["key"])
+    dfs = []
+    for p in pred_paths:
+        df = pd.read_csv(p)
+        fname_col = find_col(df, ["Original_Filename", "filename", "image_name", "img_name", "file", "path", "image_path"], f"{model_name} 檔名")
+        score_col = find_col(df, ["Max_Score", "anomaly_score", "image_score", "score", "pred_score", "Filtered_Max_Score", "Raw_Max_Score"], f"{model_name} 分數")
+        sub = pd.DataFrame()
+        sub["key"] = df[fname_col].apply(extract_stem_key)
+        sub["score"] = pd.to_numeric(df[score_col], errors="coerce")
+        dfs.append(sub)
+
+    pred = pd.concat(dfs, ignore_index=True).dropna(subset=["score"]).drop_duplicates(subset=["key"])
 
     merged = pd.merge(gt_df, pred, on="key", how="left")
     missing = merged["score"].isna().sum()
@@ -276,7 +285,7 @@ def main():
     parser = argparse.ArgumentParser(description="Dataset 1 評估與簡報視覺化（Page 5 & Page 6）")
     parser.add_argument("--gt", type=str, default=DEFAULT_GT_CSV, help="dataset1_gt.csv 路徑")
     parser.add_argument("--musc_csv", type=str, default=DEFAULT_MUSC_CSV, help="MuSc-V2 escape_ranking_report.csv 路徑")
-    parser.add_argument("--foundad_csv", type=str, default=DEFAULT_FOUNDAD_CSV, help="FoundAD 分數 CSV 路徑（選填）")
+    parser.add_argument("--foundad_csv", nargs="+", default=None, help="FoundAD 分數 CSV 路徑（可填多份，空白隔開）")
     parser.add_argument("--musc_thr", type=float, default=DEFAULT_MUSC_THR, help="MuSc-V2 單一門檻")
     parser.add_argument("--foundad_thr", type=float, default=DEFAULT_FOUNDAD_THR, help="FoundAD 單一門檻")
     parser.add_argument("--out_dir", type=str, default=DEFAULT_OUT_DIR, help="輸出圖片資料夾")
@@ -287,10 +296,12 @@ def main():
     print(f"已載入 Dataset 1 GT：{len(gt_df)} 筆（瑕疵 {int(gt_df['gt_label'].sum())} / 正常 {int((gt_df['gt_label']==0).sum())}）")
 
     models_info = []
-    if args.foundad_csv and os.path.exists(args.foundad_csv):
-        df_f = load_pred(args.foundad_csv, gt_df, "FoundAD Mix-222")
-        m_f = calc_metrics(df_f, args.foundad_thr)
-        models_info.append({"name": "FoundAD Mix-222", "df": df_f, "metrics": m_f, "color": COLOR_FOUNDAD, "marker": "D"})
+    if args.foundad_csv:
+        valid_f = [p for p in args.foundad_csv if os.path.exists(p)]
+        if valid_f:
+            df_f = load_pred(valid_f, gt_df, "FoundAD Mix-222")
+            m_f = calc_metrics(df_f, args.foundad_thr)
+            models_info.append({"name": "FoundAD Mix-222", "df": df_f, "metrics": m_f, "color": COLOR_FOUNDAD, "marker": "D"})
 
     if args.musc_csv and os.path.exists(args.musc_csv):
         df_m = load_pred(args.musc_csv, gt_df, "MuSc-V2")
