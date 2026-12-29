@@ -1245,16 +1245,30 @@ def _run_msm_for_single_layer(
     patch_scores_accum: torch.Tensor,
     t_total_infer_start: float,
 ) -> None:
-    """針對單一層特徵：先執行原論文 SNAMD (L2正規化 + 多尺度 SWPooling 融合壓縮)，再執行單次 MSM 互評。"""
-    bank_dev = device if (device.type == "cuda" and total_tiles <= 1200) else torch.device("cpu")
+    """針對單一層特徵：先執行原論文 SNAMD (L2正規化 + 多尺度 SWPooling 融合壓縮)，再執行單次 MSM 互評 (H100 80GB 動態 VRAM 優化版)。"""
+    free_vram, total_vram = (0, 0)
+    if device.type == "cuda":
+        free_vram, total_vram = torch.cuda.mem_get_info(device)
+        need_bank_bytes = total_tiles * num_patches * embed_dim * 2
+        # 預留 14 GiB 給 einsum 中間張量 (32x64x1369x1369 fp16 ≈ 7.7 GiB) 與 PyTorch workspace
+        bank_dev = device if (need_bank_bytes + 14 * (1024 ** 3)) < free_vram else torch.device("cpu")
+    else:
+        bank_dev = torch.device("cpu")
+
     bank_host = torch.empty((total_tiles, num_patches, embed_dim), dtype=torch.float16, device=bank_dev)
 
-    prep_bs = 16 if any(r > 1 for r in r_list) else 128
+    is_big_gpu = (device.type == "cuda") and (total_vram >= 40 * (1024 ** 3))
+    if any(r > 1 for r in r_list):
+        prep_bs = 32 if is_big_gpu else 16
+    else:
+        prep_bs = 256 if is_big_gpu else 128
+
+    raw_on_gpu = (layer_raw_buf.device == device)
     for b_s in range(0, total_tiles, prep_bs):
         b_e = min(total_tiles, b_s + prep_bs)
-        raw_norm = F.normalize(layer_raw_buf[b_s:b_e].to(device).float(), dim=-1)
+        raw_slice = layer_raw_buf[b_s:b_e] if raw_on_gpu else layer_raw_buf[b_s:b_e].to(device, non_blocking=True)
+        raw_norm = F.normalize(raw_slice.float(), dim=-1)
         sub_2d = raw_norm.transpose(1, 2).reshape(b_e - b_s, embed_dim, grid_hw, grid_hw)
-
         fused = torch.zeros_like(raw_norm)
         for r in r_list:
             if r == 1:
@@ -1262,58 +1276,65 @@ def _run_msm_for_single_layer(
             else:
                 fused += _swpooling_2d(sub_2d, r=r)
         fused /= float(len(r_list))
-
         normed = F.normalize(fused, dim=-1).half()
         bank_host[b_s:b_e].copy_(normed)
-        del raw_norm, sub_2d, fused, normed
+        del raw_slice, raw_norm, sub_2d, fused, normed
+
+    # 整層分數先留在 GPU 累積，算完一次搬回 CPU，避免迴圈內頻繁 GPU->CPU 同步
+    layer_scores_accum = torch.zeros((total_tiles, num_patches), dtype=torch.float32, device=device)
+    parent_ids_dev = parent_ids_tensor.to(device) if device.type == "cuda" else parent_ids_tensor
+    bank_on_gpu = (bank_dev == device)
+    peer_step = 64 if device.type == "cuda" else 32
 
     for q_start in range(0, total_tiles, msm_chunk_size):
         q_end = min(total_tiles, q_start + msm_chunk_size)
-        q_feat = bank_host[q_start:q_end].to(device)
+        q_feat = bank_host[q_start:q_end] if bank_on_gpu else bank_host[q_start:q_end].to(device, non_blocking=True)
         b_q = q_end - q_start
-
-        q_parents = parent_ids_tensor[q_start:q_end].unsqueeze(1)
-        valid_peer_mask = (parent_ids_tensor.unsqueeze(0) != q_parents)
+        q_parents = parent_ids_dev[q_start:q_end].unsqueeze(1)
+        valid_peer_mask = (parent_ids_dev.unsqueeze(0) != q_parents)
         if not torch.any(valid_peer_mask):
-            self_indices = torch.arange(q_start, q_end).unsqueeze(1)
-            valid_peer_mask = (torch.arange(total_tiles).unsqueeze(0) != self_indices)
+            self_indices = torch.arange(q_start, q_end, device=device).unsqueeze(1)
+            valid_peer_mask = (torch.arange(total_tiles, device=device).unsqueeze(0) != self_indices)
 
         if max_peer_tiles > 0 and total_tiles > max_peer_tiles:
-            peer_indices = torch.randperm(total_tiles)[:max_peer_tiles]
-            sub_bank_t = bank_host[peer_indices].to(device).transpose(1, 2).contiguous()
-            sub_mask = valid_peer_mask[:, peer_indices].to(device)
+            peer_indices_dev = torch.randperm(total_tiles, device=device)[:max_peer_tiles]
+            if bank_on_gpu:
+                sub_bank = bank_host[peer_indices_dev]
+            else:
+                sub_bank = bank_host[peer_indices_dev.cpu()].to(device, non_blocking=True)
+            sub_mask = valid_peer_mask[:, peer_indices_dev]
         else:
-            sub_bank_t = bank_host.to(device).transpose(1, 2).contiguous()
-            sub_mask = valid_peer_mask.to(device)
+            sub_bank = bank_host if bank_on_gpu else bank_host.to(device)
+            sub_mask = valid_peer_mask
 
-        num_sub_peers = sub_bank_t.shape[0]
-        peer_step = 64 if device.type == "cuda" else 32
+        num_sub_peers = sub_bank.shape[0]
         min_dist_chunks = []
         for p_s in range(0, num_sub_peers, peer_step):
             p_e = min(num_sub_peers, p_s + peer_step)
-            sim_chunk = torch.einsum("qic,mcj->qmij", q_feat, sub_bank_t[p_s:p_e])
+            # 直接用 qic,mjc->qmij，省去 .transpose(1, 2).contiguous() 的整塊記憶體複製
+            sim_chunk = torch.einsum("qic,mjc->qmij", q_feat, sub_bank[p_s:p_e])
             min_dist_chunks.append((1.0 - sim_chunk.max(dim=-1).values).float())
             del sim_chunk
 
         min_dist_per_peer = torch.cat(min_dist_chunks, dim=1)
-        del min_dist_chunks, sub_bank_t
+        del min_dist_chunks, sub_bank
 
         invalid_mask_3d = (~sub_mask).unsqueeze(-1).expand_as(min_dist_per_peer)
         min_dist_per_peer = min_dist_per_peer.masked_fill(invalid_mask_3d, float("inf"))
-
         sorted_dists, _ = torch.sort(min_dist_per_peer, dim=1)
         valid_counts = sub_mask.sum(dim=1).clamp(min=1)
+
         for bi in range(b_q):
             v_cnt = int(valid_counts[bi].item())
             k_take = max(1, int(round(v_cnt * mutual_ratio)))
             k_take = min(k_take, v_cnt)
-            score_bi = sorted_dists[bi, :k_take, :].mean(dim=0)
-            patch_scores_accum[q_start + bi] += score_bi.cpu() / float(num_layers_to_run)
+            layer_scores_accum[q_start + bi] = sorted_dists[bi, :k_take, :].mean(dim=0)
+
         del min_dist_per_peer, sorted_dists
 
-    del bank_host
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
+    patch_scores_accum += layer_scores_accum.cpu() / float(num_layers_to_run)
+    del bank_host, layer_scores_accum
+
 
 
 @torch.inference_mode()
@@ -1334,10 +1355,10 @@ def run_muscv2_zero_shot_inference(
     amp_dtype_str: str = "bf16",
 ):
     """
-    執行 MuSc-V2 Training-Free & Zero-Shot 互評推論管線 (Position-wise 同座標 MSM + 全晶圓級 RsCon)：
-    - 依 (y, x) 座標分批執行 SNAMD (SWPooling) 與 MSM，單批僅佔 N 塊記憶體 (700 張僅 ~7.2 GiB / 4層)。
+    執行 MuSc-V2 Training-Free & Zero-Shot 互評推論管線 (H100 80GB 優化版)：
+    - 依 (y, x) 座標分批執行 SNAMD (SWPooling) 與 MSM。
+    - 動態偵測 GPU 剩餘 VRAM：顯存足夠時將多層特徵庫與 MSM bank_host 全程常駐 GPU。
     - 跨座標彙整每片晶圓「全片最高分 Patch」的倒數第二層特徵，最後統一執行原論文全晶圓級 RsCon (k=7 WMO)。
-    - 公開中低解析度資料集全部切塊皆為 (0, 0)，自動無縫退化為標準整圖互評。
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -1390,13 +1411,43 @@ def run_muscv2_zero_shot_inference(
     max_group_size = max(len(v) for v in pos_groups.values())
 
     avail_ram = get_available_ram_bytes()
+    free_vram, total_vram = (0, 0)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        free_vram, total_vram = torch.cuda.mem_get_info(device)
+
     single_layer_bytes = max_group_size * num_patches * embed_dim * 2
-    can_single_pass = (single_layer_bytes * (num_layers_to_run + 1)) <= int(avail_ram * 0.60)
-    extract_mode_str = (
-        f"單次 Forward 全層收集 (4x提速, 單座標峰值≈{(single_layer_bytes * num_layers_to_run)/(1024**3):.2f} GiB)"
-        if can_single_pass
-        else f"單層串流省記憶體模式 (AvailRAM={avail_ram/(1024**3):.1f} GiB)"
+    is_big_gpu = (device.type == "cuda") and (total_vram >= 40 * (1024 ** 3))
+
+    # 預留 18 GiB 給 Forward activation + einsum + PyTorch workspace
+    can_all_layers_gpu = (
+        device.type == "cuda"
+        and (single_layer_bytes * (num_layers_to_run + 1) + 18 * (1024 ** 3)) < free_vram
     )
+    can_single_pass = can_all_layers_gpu or (
+        (single_layer_bytes * (num_layers_to_run + 1)) <= int(avail_ram * 0.60)
+    )
+    buf_dev = device if can_all_layers_gpu else torch.device("cpu")
+    bank_will_use_gpu = (
+        device.type == "cuda"
+        and (single_layer_bytes + 14 * (1024 ** 3)) < free_vram
+    )
+
+    if can_all_layers_gpu:
+        extract_mode_str = (
+            f"🚀 全層常駐 GPU VRAM (單次Forward + 零PCIe搬移, "
+            f"預估峰值≈{(single_layer_bytes * (num_layers_to_run + 1))/(1024**3):.1f} / {free_vram/(1024**3):.1f} GiB)"
+        )
+    elif can_single_pass:
+        extract_mode_str = (
+            f"單次 Forward 全層存 CPU + bank_host={'GPU' if bank_will_use_gpu else 'CPU'} "
+            f"(單層≈{single_layer_bytes/(1024**3):.2f} GiB, FreeVRAM={free_vram/(1024**3):.1f} GiB)"
+        )
+    else:
+        extract_mode_str = (
+            f"單層串流省記憶體模式 (AvailRAM={avail_ram/(1024**3):.1f} GiB, "
+            f"FreeVRAM={free_vram/(1024**3):.1f} GiB)"
+        )
 
     mode_desc = (
         f"同座標分批互評 Position-wise ({num_positions} 個座標格, 每格≤{max_group_size}塊)"
@@ -1408,10 +1459,11 @@ def run_muscv2_zero_shot_inference(
         if (max_peer_tiles <= 0 or max_group_size <= max_peer_tiles)
         else f"抽樣互評 (MaxPeers={max_peer_tiles})"
     )
+    msm_chunk_preview = 32 if is_big_gpu else (8 if max_group_size >= 600 else 16)
     log_and_print(
         f"\n[Step 2 — MuSc-V2 Zero-Shot 互評推理 ({mode_desc})] Device={device} | Images={num_images} | TotalTiles={total_tiles_all}\n"
         f" ↳ 核心演算法: Layers={use_layers} | r_list={r_list} (SNAMD SWPooling) | {peer_desc} | Mutual_Ratio={mutual_ratio:.2f} | 全晶圓級 RsCon={'ON(k=7)' if rscon_weight > 0 else 'OFF'}\n"
-        f" ↳ 加速配置 : BatchSize={infer_batch_size} | I/O Workers={num_workers} | AMP={amp_str if use_amp else 'off'} | {extract_mode_str}",
+        f" ↳ 加速配置 : BatchSize={infer_batch_size} | MSM_Chunk={msm_chunk_preview} | I/O Workers={num_workers} | AMP={amp_str if use_amp else 'off'} | {extract_mode_str}",
         log_files,
     )
 
@@ -1431,7 +1483,6 @@ def run_muscv2_zero_shot_inference(
 
     wafer_best_score = torch.full((num_images,), -1.0, dtype=torch.float32, device="cpu")
     wafer_salient_feat = torch.zeros((num_images, embed_dim), dtype=torch.float32, device="cpu")
-
     os.makedirs(tile_amap_dir, exist_ok=True)
     t_total_infer_start = time.perf_counter()
 
@@ -1439,7 +1490,6 @@ def run_muscv2_zero_shot_inference(
         for pos_idx, pos_key in enumerate(sorted_pos_keys, 1):
             group_recs = pos_groups[pos_key]
             m_tiles = len(group_recs)
-
             if m_tiles < 2:
                 zero_map = np.zeros((grid_hw, grid_hw), dtype=np.float32)
                 np.save(os.path.join(tile_amap_dir, f"{group_recs[0]['tile_stem']}.npy"), zero_map)
@@ -1448,11 +1498,15 @@ def run_muscv2_zero_shot_inference(
             group_patch_scores = torch.zeros((m_tiles, num_patches), dtype=torch.float32, device="cpu")
             group_salient_feats = torch.zeros((m_tiles, embed_dim), dtype=torch.float32, device="cpu")
             group_parent_ids = torch.tensor([r["parent_idx"] for r in group_recs], dtype=torch.long)
-            msm_chunk_size = (8 if m_tiles >= 600 else 16) if device.type == "cuda" else 8
+
+            if device.type == "cuda":
+                msm_chunk_size = 32 if is_big_gpu else (8 if m_tiles >= 600 else 16)
+            else:
+                msm_chunk_size = 8
 
             if can_single_pass:
                 all_layer_bufs = [
-                    torch.empty((m_tiles, num_patches, embed_dim), dtype=torch.float16, device="cpu")
+                    torch.empty((m_tiles, num_patches, embed_dim), dtype=torch.float16, device=buf_dev)
                     for _ in use_layers
                 ]
                 hook_holder: Dict[int, torch.Tensor] = {}
@@ -1472,23 +1526,22 @@ def run_muscv2_zero_shot_inference(
                         x_batch = x_batch.pin_memory().to(device, non_blocking=True)
                     else:
                         x_batch = x_batch.to(device)
-
                     hook_holder.clear()
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         _ = model(x_batch)
-
                     for slot_i in range(num_layers_to_run):
-                        tok = hook_holder[slot_i].float()
+                        tok = hook_holder[slot_i]
                         patch_tok = tok[:, -num_patches:, :]
-                        all_layer_bufs[slot_i][start_i:end_i].copy_(patch_tok.to(dtype=torch.float16, device="cpu"))
+                        if can_all_layers_gpu:
+                            all_layer_bufs[slot_i][start_i:end_i].copy_(patch_tok.to(dtype=torch.float16))
+                        else:
+                            all_layer_bufs[slot_i][start_i:end_i].copy_(patch_tok.to(dtype=torch.float16, device="cpu"))
                         del tok, patch_tok
                     del x_batch
                     hook_holder.clear()
 
                 for hdl in handles:
                     hdl.remove()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
 
                 for layer_step, l_idx in enumerate(use_layers, 1):
                     cur_buf = all_layer_bufs[layer_step - 1]
@@ -1511,23 +1564,25 @@ def run_muscv2_zero_shot_inference(
                         t_total_infer_start=t_total_infer_start,
                     )
                     if layer_step == penultimate_step:
-                        max_p_idx = group_patch_scores.argmax(dim=1)
-                        group_salient_feats.copy_(cur_buf[torch.arange(m_tiles), max_p_idx].float())
+                        max_p_idx = group_patch_scores.argmax(dim=1).to(cur_buf.device)
+                        t_idx = torch.arange(m_tiles, device=cur_buf.device)
+                        group_salient_feats.copy_(cur_buf[t_idx, max_p_idx].float().cpu())
                     all_layer_bufs[layer_step - 1] = None
                     del cur_buf
                 del all_layer_bufs
             else:
-                storage_device = device if (device.type == "cuda" and m_tiles <= 350) else torch.device("cpu")
+                cur_single_bytes = m_tiles * num_patches * embed_dim * 2
+                storage_device = (
+                    device
+                    if (device.type == "cuda" and (cur_single_bytes * 2 + 18 * (1024 ** 3)) < free_vram)
+                    else torch.device("cpu")
+                )
                 layer_raw_buf = torch.empty((m_tiles, num_patches, embed_dim), dtype=torch.float16, device=storage_device)
-
                 for layer_step, l_idx in enumerate(use_layers, 1):
                     hook_holder = {}
-
                     def _hook(_mod, _inp, out):
                         hook_holder["feat"] = out[0] if isinstance(out, tuple) else out
-
                     handle = blocks[l_idx].register_forward_hook(_hook)
-
                     for start_i in range(0, m_tiles, infer_batch_size):
                         end_i = min(m_tiles, start_i + infer_batch_size)
                         batch_tensors = list(io_pool.map(_load_and_transform, group_recs[start_i:end_i]))
@@ -1536,20 +1591,15 @@ def run_muscv2_zero_shot_inference(
                             x_batch = x_batch.pin_memory().to(device, non_blocking=True)
                         else:
                             x_batch = x_batch.to(device)
-
                         hook_holder.clear()
                         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                             _ = model(x_batch)
-
-                        tok = hook_holder["feat"].float()
+                        tok = hook_holder["feat"]
                         patch_tok = tok[:, -num_patches:, :]
                         layer_raw_buf[start_i:end_i].copy_(patch_tok.to(dtype=torch.float16, device=storage_device))
                         del x_batch, tok, patch_tok
                         hook_holder.clear()
-
                     handle.remove()
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
 
                     _run_msm_for_single_layer(
                         layer_raw_buf=layer_raw_buf,
@@ -1589,10 +1639,7 @@ def run_muscv2_zero_shot_inference(
                     os.path.join(tile_amap_dir, f"{rec['tile_stem']}.npy"),
                     amap_2d_group[i_local].astype(np.float32),
                 )
-
             del group_patch_scores, group_salient_feats, amap_2d_group
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
 
             _print_inline_progress(
                 stage_title="Step 2 座標分批互評總進度",
@@ -1601,8 +1648,7 @@ def run_muscv2_zero_shot_inference(
                 start_t=t_total_infer_start,
                 extra_info=f"pos=(y={pos_key[0]},x={pos_key[1]}), N={m_tiles}",
             )
-
-    gc.collect()
+            gc.collect()
 
     # 全晶圓級 RsCon (原論文 Eq. 14-17)
     wafer_rscon_scale = torch.ones(num_images, dtype=torch.float32)
@@ -1622,10 +1668,15 @@ def run_muscv2_zero_shot_inference(
     for p_id, fname in enumerate(img_fnames):
         manifest["images"][fname]["rscon_scale"] = float(wafer_rscon_scale[p_id].item())
 
+    if device.type == "cuda":
+        peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+        log_and_print(f"[📊 Step 2 GPU VRAM 峰值] {peak_gb:.2f} GiB", log_files)
+
     del model, wafer_best_score, wafer_salient_feat
     if device.type == "cuda":
         torch.cuda.empty_cache()
     gc.collect()
+
 
 
 # =====================================================================
