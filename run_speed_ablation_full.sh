@@ -8,7 +8,7 @@ W646_DIR="/請填入/W646圖片資料夾"
 W642_DIR="/請填入/W642圖片資料夾"
 
 RUN_SCRIPT="./run_inside_muscv2.sh"
-OUT_ROOT="./ablation_results_h100"
+OUT_ROOT="./ablation_results_full"
 
 # 若 df -h 剩餘空間 < 500GB，請改為 1（每批跑完 4 組後清除切塊暫存，不會刪原圖）
 CLEAN_TILE_CACHE=0
@@ -36,7 +36,7 @@ CONFIG_LIST=(
     "peer150_L3|150|5,11,23|3L_5_11_23"
 )
 
-TMP_SCRIPT="./_tmp_run_speed_h100.sh"
+TMP_SCRIPT="./_tmp_run_speed_full.sh"
 
 for B_ITEM in "${BATCH_LIST[@]}"; do
     IFS='|' read -r BATCH_NAME BATCH_DIR <<< "${B_ITEM}"
@@ -52,7 +52,7 @@ for B_ITEM in "${BATCH_LIST[@]}"; do
         CONSOLE_LOG="${OUT_ROOT}/${RUN_TAG}.log"
 
         echo "============================================================"
-        echo "[$(date '+%F %T')] [H100] 開始: ${RUN_TAG} (peer=${PEER_VAL}, layers=${LAYER_TAG})"
+        echo "[$(date '+%F %T')] [FULL] 開始: ${RUN_TAG} (peer=${PEER_VAL}, layers=${LAYER_TAG})"
         echo "============================================================"
 
         cp "${RUN_SCRIPT}" "${TMP_SCRIPT}"
@@ -92,5 +92,5 @@ done
 
 rm -f "${TMP_SCRIPT}"
 echo "============================================================"
-echo "[$(date '+%F %T')] [H100] 所有速度消融排程結束！清單: ${MANIFEST}"
+echo "[$(date '+%F %T')] [FULL] 所有速度消融排程結束！清單: ${MANIFEST}"
 echo "============================================================"

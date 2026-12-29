@@ -2,7 +2,7 @@
 
 本專案基於 **MuSc-V2 (TPAMI 2026 / arXiv:2511.10047v2)** 打造全自動、**完全免訓練（Training-Free）** 且 **零標註樣本（Zero-Shot / Zero-GT）** 的工業視覺與晶圓瑕疵異常偵測管線。
 
-與需要挑選 Golden Support Set 並微調訓練的模型不同，**MuSc-V2 直接透過盲池內影像彼此之間的跨圖塊互評機制（Mutual Scoring Mechanism, MSM）與全域鄰域重評（RsCon）** 找出隔離的異常瑕疵，天生具備 **0 訓練時間、0 過擬合風險** 的優勢，同時完整還原原論文核心並針對廠內高解析度晶圓與 H100 80 GB 環境完成落地優化：
+與需要挑選 Golden Support Set 並微調訓練的模型不同，**MuSc-V2 直接透過盲池內影像彼此之間的跨圖塊互評機制（Mutual Scoring Mechanism, MSM）與全域鄰域重評（RsCon）** 找出隔離的異常瑕疵，天生具備 **0 訓練時間、0 過擬合風險** 的優勢，同時完整還原原論文核心並針對廠內高解析度晶圓與高顯存 GPU 環境完成落地優化：
 
 * **Step 0 自動方向對齊與逆轉還原（`--align_mode`）**：
   * 自動以資料集第 1 張圖為基準，透過「粗搜（每 5°）＋精搜（±5° 內每 0.5°）」將其餘晶圓旋轉對齊後再切塊，解決機台拍攝轉向問題。
@@ -12,12 +12,12 @@
   * **Position-wise 同座標分批互評**：依 `(y, x)` 座標將切塊分組（邊緣只跟邊緣比、中心只跟中心比），單批記憶體僅取決於總晶圓數 $N$。
   * **SNAMD（SWPooling 多尺度融合壓縮）**：對每層特徵進行 L2 正規化後，以相似度加權池化（Similarity-Weighted Pooling）融合多尺度鄰域（`r=1,3,5`）並壓縮回原維度，每層僅需執行 1 次 MSM 互評（提速 3 倍）。
   * **MSM（跨片互評）**：排除同母圖切塊，並依原論文取最低距離前 **30%** 做區間平均（IA）。支援 `MAX_PEER_TILES=0`（100% $N \times N$ 全體互評）或指定上限（如 `150`–`300`）。
-  * **全晶圓級 RsCon（$k=7$ WMO 重評校準）**：跨座標追蹤每片晶圓「全片最高異常分 Patch」的倒數第二層特徵，全部座標跑完後統一執行整片晶圓級 $k=7$ WMO 重評，並於 Step 3 縫合時直接乘回校準係數（0 額外磁碟 I/O）。
-* **H100 80 GB 動態 VRAM 優化（已套用至 `1_infer_muscv2_no_gt.py`）**：
-  * 透過 `patch_h100.py` 移除舊版寫死的 `total_tiles <= 1200` CPU 卸載門檻，改為動態偵測剩餘 GPU VRAM（自動預留 14–18 GiB 緩衝）。
-  * 在 H100 80 GB 上，W639 / W646 / W642 的全 4 層特徵庫與 `bank_host` 可**全程常駐 GPU**（零 PCIe 重複搬移）；Dataset 2（4,705 張）則自動將 4 層存於 CPU、`bank_host` 留於 GPU，消除每 8 張重複搬運瓶頸。
+  * **全晶圓級 RsCon（k=7 WMO 重評校準）**：跨座標追蹤每片晶圓「全片最高異常分 Patch」的倒數第二層特徵，全部座標跑完後統一執行整片晶圓級 $k=7$ WMO 重評，並於 Step 3 縫合時直接乘回校準係數（0 額外磁碟 I/O）。
+* **高顯存 GPU 動態 VRAM 優化（已套用至 `1_infer_muscv2_no_gt.py`）**：
+  * 透過 `patch_dynamic_vram.py` 移除舊版寫死的 `total_tiles <= 1200` CPU 卸載門檻，改為動態偵測剩餘 GPU VRAM（自動預留 14–18 GiB 緩衝）。
+  * 在高顯存 GPU 上，W639 / W646 / W642 的全 4 層特徵庫與 `bank_host` 可**全程常駐 GPU**（零 PCIe 重複搬移）；Dataset 2（4,705 張）則自動將 4 層存於 CPU、`bank_host` 留於 GPU，消除每 8 張重複搬運瓶頸。
   * 移除無謂的 `.transpose(1, 2).contiguous()` 複製（改用 `einsum("qic,mjc->qmij")`），於 40 GB 以上顯卡自動放大 `msm_chunk_size=32`、`prep_bs=32`，並在 GPU 端累積整層分數後一次性回傳 CPU。
-  * 原始舊版已完整備份為 `1_infer_muscv2_no_gt.py.bak_before_h100`，隨時可還原。
+  * 原始舊版保留於 Git 版本控制紀錄中；若於其他環境執行 `patch_dynamic_vram.py`，亦會自動先備份為 `1_infer_muscv2_no_gt.py.bak_legacy`。
 * **動態畫框輸出控制（`--top_pct` / `--top_k` / `--all`）**：
   * 支援透過指令列自由指定輸出前幾 %（如 `--top_pct 5`、`--top_pct 15`）、前幾張（如 `--top_k 30`），或針對全瑕疵資料集指定 `--all`（即 `--top_pct 100`）全部畫框輸出，並內建保底畫框機制避免微塵濾波漏畫。
 * **推論前圓形背景遮罩與獨立設定檔（`test_mask_muscv2.sh`）**：可在正式推論前將圓形晶圓外的背景塗黑（支援自動偵測圓心/半徑，或手動指定像素/比例）。測完後會自動依資料夾階層（`UNIQUE_TAG`）存成獨立的 `.env` 設定檔，`run_inside_muscv2.sh` 執行時自動對應載入，多資料夾批次跑也不會互相污染。
@@ -25,11 +25,11 @@
   * 自動偵測圖片解析度：廠內大圖（≥ 1536 px，如 4096×4096、5000×5000）自動切為 512×512（重疊 64 px / 12.5%）並跳過純黑背景塊；廠外公開集（< 1536 px）自動維持整張原圖推論。
   * 自動同時偵測實體主機與 Docker cgroup (v1/v2) 記憶體上限，安全切換單次 Forward 全層收集或單層串流模式。
 * **完整的 CSV 自動化評估、雙模型簡報繪圖與消融實驗工具組**：
-  * 內建 11 支母體維護／抽樣／雙模型評估與繪圖 Python 腳本，加上 2 支 GPU 消融排程 Shell 腳本（`run_d3_filter_ablation.sh`、`run_speed_ablation.sh`）與 2 支免 GPU 離線消融腳本（`analyze_batch_drift.py`、`analyze_unsupervised_thresholds.py`），完整涵蓋 Dataset 1 / 2 / 3 驗證、濾波消融、速度／層數消融、單批 vs. 跨批 Data Drift 與無標註門檻策略比較。
+  * 內建 12 支母體維護／抽樣／雙模型評估與視覺化 Python 腳本（含 `draw_json_bboxes.py` 廠內 JSON 畫框定位），加上 3 支 GPU 消融排程 Shell 腳本（`run_d3_filter_ablation.sh`、`run_speed_ablation.sh`、`run_speed_ablation_full.sh`）與 3 支免 GPU 離線消融／彙整腳本（`summarize_ablation.py`、`analyze_batch_drift.py`、`analyze_unsupervised_thresholds.py`），完整涵蓋 Dataset 1 / 2 / 3 驗證、濾波消融、速度／層數消融、同環境全量消融、單批 vs. 跨批 Data Drift 與無標註門檻策略比較。
 
 ---
 
-## 一、環境、離線權重與 H100 優化準備
+## 一、環境、離線權重與動態 VRAM 優化準備
 
 1. **啟動 Conda 環境與安裝相依套件**：
    ```bash
@@ -42,7 +42,7 @@
 2. **賦予 Shell 腳本執行權限（首次使用）**：
    ```bash
    chmod +x test_mask_muscv2.sh run_inside_muscv2.sh run_outside_muscv2.sh \
-            split_dataset_muscv2.sh run_d3_filter_ablation.sh run_speed_ablation.sh
+            split_dataset_muscv2.sh run_d3_filter_ablation.sh run_speed_ablation.sh run_speed_ablation_full.sh
    ```
 
 3. **離線預訓練權重放置位置（公司無外網環境必看）**：
@@ -51,15 +51,15 @@
    * `./hub_cache/` 或 `./checkpoints/`
    * `~/.cache/torch/hub/checkpoints/`
 
-4. **H100 80 GB 優化腳本套用與還原（`patch_h100.py`）**：
-   目前 repo 中的 `1_infer_muscv2_no_gt.py` **已套用** H100 80 GB 優化。若在另一台機器上只有舊版檔案，或需要驗證／還原，請執行：
+4. **動態 VRAM 優化腳本套用與還原（`patch_dynamic_vram.py`）**：
+   目前 repo 中的 `1_infer_muscv2_no_gt.py` **已套用**動態 VRAM 優化。若在另一台機器上只有舊版檔案，或需要驗證／還原，請執行：
    ```bash
-   # 套用 H100 優化（會自動先備份原檔為 1_infer_muscv2_no_gt.py.bak_before_h100）
-   python3 patch_h100.py
+   # 套用動態 VRAM 優化（會自動先備份原檔為 1_infer_muscv2_no_gt.py.bak_legacy）
+   python3 patch_dynamic_vram.py
    python3 -m py_compile 1_infer_muscv2_no_gt.py && echo "語法檢查通過！"
 
    # 如需還原回優化前的舊版（total_tiles <= 1200 寫死門檻）
-   cp 1_infer_muscv2_no_gt.py.bak_before_h100 1_infer_muscv2_no_gt.py
+   cp 1_infer_muscv2_no_gt.py.bak_legacy 1_infer_muscv2_no_gt.py   # 或透過 git checkout 還原
    ```
    > 執行推論後，若 `log.txt` 的 Step 2 標題列出現 `🚀 全層常駐 GPU VRAM (單次Forward + 零PCIe搬移)` 或 `bank_host=GPU`，即代表優化已生效；跑完後會自動印出 `[📊 Step 2 GPU VRAM 峰值] xx.xx GiB`。
 
@@ -67,7 +67,7 @@
 
 ## 二、專案完整檔案總覽
 
-本專案根目錄包含 **8 個資料夾** 與 **27 個檔案**，以下完整列出每個項目的角色定位、輸入與輸出。
+本專案根目錄包含 **8 個資料夾** 與 **29 個檔案**，以下完整列出每個項目的角色定位、輸入與輸出。
 
 ### 1. 資料夾（8 個）
 
@@ -82,14 +82,13 @@
 | `scripts/` | 原論文附帶腳本與早期輔助腳本。 |
 | `utils/` | 原論文共用工具函式庫。 |
 
-### 2. 根目錄檔案（27 個）
+### 2. 根目錄檔案（29 個）
 
-#### A. 核心推論引擎與 H100 優化（3 檔）
+#### A. 核心推論引擎與動態 VRAM 優化（2 檔）
 | 檔案名稱 | 用途說明 | 主要輸入 | 主要輸出 |
 | :--- | :--- | :--- | :--- |
-| `1_infer_muscv2_no_gt.py` | **核心無 GT 推論引擎**（Step 0 對齊與遮罩 → Step 1 切塊快取 → Step 2 SNAMD/MSM/RsCon → Step 3 縫合濾波畫框）。已套用 H100 80 GB 動態 VRAM 優化。 | 圖片資料夾、遮罩／推論參數、離線權重（通常由 Shell 腳本呼叫） | `./wafer_escape_results/inside_no_gt_muscv2_<TAG>/<時間戳>/`（報表、`.npy`、畫框圖、log） |
-| `1_infer_muscv2_no_gt.py.bak_before_h100` | 套用 `patch_h100.py` 前的**舊版自動備份檔**（保留原 `total_tiles <= 1200` 門檻），供對照或還原使用。 | 無（備份檔） | 還原時覆蓋 `1_infer_muscv2_no_gt.py` |
-| `patch_h100.py` | **H100 80 GB 一鍵優化腳本**。以 AST 精準替換 `1_infer_muscv2_no_gt.py` 中的 `_run_msm_for_single_layer` 與 `run_muscv2_zero_shot_inference`，並執行語法檢查。 | 舊版 `1_infer_muscv2_no_gt.py` | 更新後之 `1_infer_muscv2_no_gt.py`、`1_infer_muscv2_no_gt.py.bak_before_h100` |
+| `1_infer_muscv2_no_gt.py` | **核心無 GT 推論引擎**（Step 0 對齊與遮罩 → Step 1 切塊快取 → Step 2 SNAMD/MSM/RsCon → Step 3 縫合濾波畫框）。已套用動態 VRAM 優化。 | 圖片資料夾、遮罩／推論參數、離線權重（通常由 Shell 腳本呼叫） | `./wafer_escape_results/inside_no_gt_muscv2_<TAG>/<時間戳>/`（報表、`.npy`、畫框圖、log） |
+| `patch_dynamic_vram.py` | **動態 VRAM 一鍵優化腳本**。以 AST 精準替換 `1_infer_muscv2_no_gt.py` 中的 `_run_msm_for_single_layer` 與 `run_muscv2_zero_shot_inference`，並執行語法檢查。 | 舊版 `1_infer_muscv2_no_gt.py` | 更新後之 `1_infer_muscv2_no_gt.py`、`1_infer_muscv2_no_gt.py.bak_legacy` |
 
 #### B. 推論與遮罩 Shell 腳本（4 檔）
 | 檔案名稱 | 用途說明 | 主要輸入 | 主要輸出 |
@@ -99,11 +98,13 @@
 | `run_outside_muscv2.sh` | **廠外公開資料集模擬無 GT 推論腳本**（支援 MVTec AD / AD 2 / Mura / AVMap / YDFID-2）。 | 選填資料集路徑（預設使用腳本內設定類別） | `./output/2_fab_no_gt_*_muscv2/<時間戳>/`、`latest_multi_dataset_summary_muscv2.{txt,csv}`、`latest_mem_monitor.log` |
 | `split_dataset_muscv2.sh` | **軟連結均勻分包工具**（0 額外硬碟佔用），拆分超大資料夾並自動繼承 Mask `.env`。 | 圖片資料夾路徑、每包上限張數（如 `160`） | `./datasets/split_<TAG>/part_*/` 及對應之 `mask_*.env` |
 
-#### C. 消融實驗排程與免 GPU 離線分析（4 檔）
+#### C. 消融實驗排程與免 GPU 離線分析（6 檔）
 | 檔案名稱 | 用途說明 | 主要輸入 | 主要輸出 |
 | :--- | :--- | :--- | :--- |
 | `run_d3_filter_ablation.sh` | **Dataset 3 後處理濾波消融排程**（GPU）。強制 `--all` 依序跑 3 組：`d3_speckle_0`、`d3_speckle_0.003`、`d3_raw_unfiltered`（`--raw_score_mode`）。 | 腳本內 `D3_IMG_DIR`（預設 `./exp_dataset3_chipping/images`）、`run_inside_muscv2.sh` | `./ablation_results/d3_filter_manifest.csv`、`d3_*.log` 與各組推論輸出 |
 | `run_speed_ablation.sh` | **推論速度與特徵層數消融排程**（GPU）。依序對 `W639 → W646 → W642` 執行 `peer100_L4`、`peer50_L4`、`peer150_L3`（`5,11,23`），共用切塊快取，支援自動清理暫存。 | 腳本內 `W639_DIR`、`W646_DIR`、`W642_DIR`、`run_inside_muscv2.sh` | `./ablation_results/ablation_manifest.csv`、`<BATCH>__<CFG>.log` 與各組推論輸出 |
+| `run_speed_ablation_full.sh` | **同環境全量速度消融排程**（GPU）。搭配動態 VRAM 版 `1_infer_muscv2_no_gt.py`，對 `W639 → W646 → W642` 各跑 **4 組（含 `peer150_L4` Baseline，共 12 組）**，存於獨立目錄不覆蓋舊版。 | 腳本內 `W639_DIR`、`W646_DIR`、`W642_DIR`、`run_inside_muscv2.sh` | `./ablation_results_full/ablation_manifest.csv`、`<BATCH>__<CFG>.log` 與各組推論輸出 |
+| `summarize_ablation.py` | **速度消融自動彙整與繪圖**（免 GPU）。讀取 `ablation_manifest.csv` 與 GT，彙整各組總耗時、Step 2 耗時、加速倍率、AUROC、固定門檻 Recall 與 Top 5%/10% Recall。 | `--manifest`、`--gt`、選填 `--fixed_thr`、`--out_dir` | `ablation_summary.csv`、`fig_speed_vs_recall.png` |
 | `analyze_batch_drift.py` | **單批 vs. 跨批合併 Data Drift 分析**（免 GPU）。針對各批交集樣本計算分布偏移（Median/IQR/P90/P95）、Spearman 相關係數與 AUROC/Recall 差異。 | `--gt`、`--pooled`、`--w639`、`--w642`、`--w646`、選填 `--fixed_thr`、`--out_dir` | `./ablation_results/w1_offline/batch_drift_summary.csv`、`fig_drift_boxplot_compare.png`、`fig_drift_recall_compare.png` |
 | `analyze_unsupervised_thresholds.py` | **無標註門檻策略比較＋盒鬚圖**（免 GPU）。無 GT 條件下比較 `Top-K%`、`Median + kσ`、`Median + 3×MAD`、`Otsu GAP`、`Upper-Tail Max Gap`，並對照 D1 固定門檻。 | `--gt`、`--pred`、選填 `--fixed_thr`、`--out_dir` | `./ablation_results/w1_offline/unsupervised_thresholds_summary.csv`、`fig_d2_score_boxplot_by_batch.png`、`fig_d2_threshold_dist.png` |
 
@@ -118,13 +119,14 @@
 | `make_dataset1_gt.py` | **手動資料夾掃描（選用）**。若 Dataset 1 為人工分好 `Defect/` 與 `Normal/` 資料夾，直接掃描產出答案卷。 | `Dataset1_28Layer/<Batch>/{Defect,Normal}` | `dataset1_gt.csv` |
 | `export_clean_defects.py` | **純瑕疵無框原圖匯出（選用）**。依 `master_gt.csv` 匯出工程師確認之純瑕疵無框原圖（按批次分夾）。 | `master_gt.csv` + 各批 `RAW_DIRS` | `Dataset2_clean_defects/<Batch>/` |
 
-#### E. 指標評估與簡報視覺化（4 檔）
+#### E. 指標評估與簡報視覺化（5 檔）
 | 檔案名稱 | 用途說明 | 主要輸入 | 主要輸出 |
 | :--- | :--- | :--- | :--- |
 | `eval_dataset1.py` | **單模型指標評估**。計算 AUROC、ROC 最佳切點（Youden's J）P/R、套用 `--fixed_threshold` 固定門檻 P/R 與各批獨立統計。 | `--gt`、`--pred`、選填 `--fixed_threshold`、`--out_prefix` | `*_eval_summary.csv`、`*_eval_detail.csv`、`*_eval_roc_curve.png` |
 | `plot_dataset1_eval.py` | **簡報 Page 5 & 6 雙模型視覺化**。繪製 FoundAD vs. MuSc-V2 ROC 曲線疊圖（標註門檻操作點）與正常／瑕疵分數分佈對照圖。 | `--gt`、`--musc_csv`、選填 `--foundad_csv`（支援多檔）、`--out_dir` | `fig_page5_d1_roc_compare.png`、`fig_page6_d1_score_dist.png` |
 | `eval_and_plot_dataset2.py` | **簡報 Page 7 雙模型評估與曲線**。計算固定門檻 Recall/挑出比例與 Top 5%/10% Recall，並繪製複檢比例 vs. Recall 曲線。 | `--gt`、`--musc_csv`、選填 `--foundad_csv`（支援多檔與 `.txt`）、`--out_dir` | `dataset2_slide7_summary.csv`、`dataset2_musc_top5_caught_defects.csv`、`fig_page7_d2_recall_curve_full.png`、`fig_page7_d2_recall_curve_zoom30.png` |
 | `eval_and_zoom_dataset3.py` | **簡報 Page 4 & 8 Chipping 排名與局部放大**。計算是否檢出、Score 與 Rank / 26，輸出原圖放大與四合一熱力定位放大圖。 | `--gt`、`--pred`、`--orig_img`、`--amap_npy`、選填 `--cx`、`--cy`、`--crop_size`、`--out_dir` | `fig_page4_chipping_sample.png`、`fig_page8_d3_chipping_zoom.png` |
+| `draw_json_bboxes.py` | **廠內 JSON 標註座標解析與畫框**（免 GPU）。支援前綴配對（`xxx_OriginalCrop.jpg` ↔ `xxx_.tiff_*.json`）與 `mdc_object_coord`（`xyxy`）、LabelMe、COCO 等格式，自動印出 `--cx --cy` 並繪製外圍黃色定位框。 | `--input_dir`、`--output_dir`、選填 `--bbox_format`、`--save_crop`、`--crop_size`、`--recursive` | `<prefix>_bbox.jpg`、`<prefix>_box*_crop*.jpg`（選用）、`bbox_summary.csv` |
 
 #### F. 專案設定、文件與授權（5 檔）
 | 檔案名稱 | 用途說明 |
@@ -189,7 +191,7 @@ bash test_mask_muscv2.sh /workspace/dataset_use/W639/TMQB28/other_status 0.0 251
 * 開啟 `./wafer_escape_results/mask_preview_test/<時間戳記>/mask_preview/` 確認**綠圈**（實際遮罩）與**黃十字**（圓心）貼合晶圓即可。
 
 #### 步驟 2：啟動推論（`run_inside_muscv2.sh`，支援動態輸出張數與 `nohup`）
-改為 Position-wise 同座標分批互評與 H100 動態 VRAM 優化後，單批 700 張至 2,770 張乃至 Dataset 2（4,705 張）皆可直接整包送入推論（開跑前建議先以 `df -h` 與 `nvidia-smi` 確認空間與顯存）：
+改為 Position-wise 同座標分批互評與動態 VRAM 優化後，單批 700 張至 2,770 張乃至 Dataset 2（4,705 張）皆可直接整包送入推論（開跑前建議先以 `df -h` 與 `nvidia-smi` 確認空間與顯存）：
 
 ```bash
 # 1. 預設輸出 Top 5% 畫框圖（背景掛機，關閉 SSH 不中斷）
@@ -262,7 +264,7 @@ python3 1_infer_muscv2_no_gt.py --help
 | `WAFER_EDGE_MARGIN` | `0.04` | 後處理圓周外圈平滑衰減寬度佔半徑比例（預設外圈 4%）。 |
 | `MIN_TILING_RES` | `1536` | 大圖防呆門檻：圖片長邊 ≥ 1536 px 才啟動切塊，低於此解析度自動整張推論。 |
 | `TILE_SIZE` / `TILE_OVERLAP` | `512` / `64` | 切塊解析度與重疊寬度（64 / 512 = 12.5% 重疊）。 |
-| `INFER_BATCH_SIZE` | `64` | 特徵提取 Batch Size（H100 80 GB 可穩定維持 `64`；若顯存較小可降至 `16` 或 `8`）。 |
+| `INFER_BATCH_SIZE` | `64` | 特徵提取 Batch Size（高顯存 GPU 可穩定維持 `64`；若顯存較小可降至 `16` 或 `8`）。 |
 | `SPECKLE_FILTER_RATIO` | `0.008` | 形態學開運算濾除微塵雜訊的比例（抓極微小顆粒或 Chipping 時可降至 `0.003` 或 `0`）。 |
 | `RAW_SCORE_MODE` | `""` | 設為 `"--raw_score_mode"` 時關閉全部後處理（開運算、邊緣衰減與峰值平均），改回純 Gaussian Blur ＋ 單點 `np.max` 取分。 |
 | `RSCON_WEIGHT` | `0.15` | 全晶圓級 RsCon 重評開關：`> 0` 啟用原論文 $k=7$ WMO 校準，`0` 關閉。 |
@@ -272,7 +274,7 @@ python3 1_infer_muscv2_no_gt.py --help
 ## 六、全專案標準使用順序（End-to-End 完整流程）
 
 ```text
-[階段 0] patch_h100.py (若尚未套用) & 準備離線權重
+[階段 0] patch_dynamic_vram.py (若尚未套用) & 準備離線權重
    │
    ▼
 [階段 1] 母體建置：build_master_gt.py ─▶ recalc_metrics.py ─▶ calc_batch_distribution.py
@@ -293,10 +295,12 @@ python3 1_infer_muscv2_no_gt.py --help
    └─ eval_and_zoom_dataset3.py  (Page 4 & 8)
    │
    ▼
-[階段 6] 消融實驗與免 GPU 離線分析：
-   ├─ GPU：run_d3_filter_ablation.sh (濾波消融 3 組)
-   ├─ GPU：run_speed_ablation.sh     (速度 / 層數消融，W639 → W646 → W642)
-   ├─ CPU：analyze_batch_drift.py    (單批 vs. 跨批 Data Drift)
+[階段 6] 消融實驗、彙整與免 GPU 離線分析：
+   ├─ GPU：run_d3_filter_ablation.sh  (濾波消融 3 組)
+   ├─ CPU：draw_json_bboxes.py        (解析廠內 JSON 畫框，取得 --cx --cy)
+   ├─ GPU：run_speed_ablation.sh / run_speed_ablation_full.sh (速度 / 層數消融)
+   ├─ CPU：summarize_ablation.py      (彙整耗時、加速比、AUROC/Recall 與畫圖)
+   ├─ CPU：analyze_batch_drift.py     (單批 vs. 跨批 Data Drift)
    └─ CPU：analyze_unsupervised_thresholds.py (無標註門檻策略＋盒鬚圖)
    │
    ▼
@@ -310,14 +314,14 @@ python3 1_infer_muscv2_no_gt.py --help
 
 ---
 
-### 階段 0：環境與 H100 優化確認
+### 階段 0：環境與動態 VRAM 優化確認
 ```bash
 conda activate muscv2
 df -h .
 nvidia-smi
 python3 -m py_compile 1_infer_muscv2_no_gt.py && echo "OK"
 ```
-*(若為舊版尚未優化之環境，請先執行 `python3 patch_h100.py`。)*
+*(若為舊版尚未優化之環境，請先執行 `python3 patch_dynamic_vram.py`。)*
 
 ### 階段 1：瑕疵母體建置與維護
 1. **初次建置母體**：設定好路徑後執行 `python3 build_master_gt.py`，產出 `master_gt.csv`。
@@ -434,7 +438,34 @@ grep -H "GPU VRAM 峰值" ./ablation_results/W*__*.log
 ```
 > **輸出**：`./ablation_results/ablation_manifest.csv`（含 `batch, config, max_peer_tiles, layers, wall_sec, run_dir, report_csv, log_txt`）與各組 `<BATCH>__<CFG>.log`。*(註：預設跑 `peer100_L4`、`peer50_L4`、`peer150_L3` 三組；若需同環境一併跑 `peer150_L4` Baseline，可在 `CONFIG_LIST` 中補入 `"peer150_L4|150||4L_5_11_17_23"`。)*
 
-#### 6-3. 單批 vs. 跨批合併 Data Drift 分析（免 GPU，`analyze_batch_drift.py`）
+#### 6-2B. 同環境全量速度消融（GPU，`run_speed_ablation_full.sh`）
+在套用 `patch_dynamic_vram.py` 後，若需於同一高顯存 GPU 環境下**一次跑完含 `peer150_L4` Baseline 的 12 組（3 批 × 4 組）**並保留舊版 `./ablation_results/` 作為 Before vs. After 對照，請使用此腳本：
+```bash
+mkdir -p ./ablation_results_full
+nohup bash run_speed_ablation_full.sh > ./ablation_results_full/master_full.log 2>&1 &
+
+# 確認啟動與是否觸發全層常駐 GPU 模式（看前 1–2 分鐘 log）
+ps aux | grep run_speed_ablation_full.sh
+tail -n 30 ./ablation_results_full/W639__peer150_L4.log
+
+# 抓出各組 GPU VRAM 峰值
+grep -H "GPU VRAM 峰值" ./ablation_results_full/W*__*.log
+```
+> **輸出**：`./ablation_results_full/ablation_manifest.csv`、`master_full.log` 與各組 `<BATCH>__<CFG>.log`。
+
+#### 6-3. 速度消融自動彙整與繪圖（免 GPU，`summarize_ablation.py`）
+自動讀取 `ablation_manifest.csv`（會略過尚未跑完的組別），支援 `master_gt.csv` 或 `dataset2_gt.csv`；若清單內含 `peer150_L4`（如 `run_speed_ablation_full.sh` 產出），將自動計算 `speedup_vs_base`：
+```bash
+# 彙整全量重跑結果（若要彙整舊版，將路徑改為 ./ablation_results 即可）
+python3 summarize_ablation.py \
+  --manifest "./ablation_results_full/ablation_manifest.csv" \
+  --gt "./exp_dataset2_25_to_1/dataset2_gt.csv" \
+  --fixed_thr 0.2690 \
+  --out_dir "./ablation_results_full"
+```
+> **輸出**：`ablation_summary.csv`、`fig_speed_vs_recall.png`（300 DPI 全英文對照圖）。
+
+#### 6-4. 單批 vs. 跨批合併 Data Drift 分析（免 GPU，`analyze_batch_drift.py`）
 直接讀取既有 CSV，針對每批與 Dataset 2 的交集樣本進行 1 對 1 對照：
 ```bash
 python3 analyze_batch_drift.py \
@@ -448,7 +479,7 @@ python3 analyze_batch_drift.py \
 ```
 > **輸出**：`batch_drift_summary.csv`、`fig_drift_boxplot_compare.png`、`fig_drift_recall_compare.png`。
 
-#### 6-4. 無標註門檻策略比較＋盒鬚圖（免 GPU，`analyze_unsupervised_thresholds.py`）
+#### 6-5. 無標註門檻策略比較＋盒鬚圖（免 GPU，`analyze_unsupervised_thresholds.py`）
 在不偷看 GT 標籤的前提下計算各類門檻並繪製分布圖：
 ```bash
 python3 analyze_unsupervised_thresholds.py \
@@ -458,6 +489,16 @@ python3 analyze_unsupervised_thresholds.py \
   --out_dir "./ablation_results/w1_offline"
 ```
 > **輸出**：`unsupervised_thresholds_summary.csv`、`fig_d2_score_boxplot_by_batch.png`（雙面板盒鬚圖：整體＋各批）、`fig_d2_threshold_dist.png`（線性＋對數 Y 軸直方圖）。*(未全數複核的背景標示為 `unverified_flagged`，不稱呼為 FP。)*
+
+#### 6-6. 廠內 JSON 標註座標解析與畫框（免 GPU，`draw_json_bboxes.py`）
+當公司提供 `xxx_OriginalCrop.jpg` 與 `xxx_.tiff_*.json`（內含 `mdc_object_coord` 等座標）時，可自動配對並在原圖畫出紅框（若框極小則自動加畫外圍黃色定位框），同時於終端機印出 `--cx <X> --cy <Y>` 供 `eval_and_zoom_dataset3.py` 直接複製使用：
+```bash
+python3 draw_json_bboxes.py \
+  --input_dir "/請填入/chipping資料夾路徑" \
+  --output_dir "./ablation_results/chipping_gt_vis" \
+  --save_crop --crop_size 512
+```
+> **輸出**：`<prefix>_bbox.jpg`、`<prefix>_box*_crop512.jpg`（加上 `--save_crop` 時產出）與 `bbox_summary.csv`。*(註：`mdc_object_coord` 預設強制依 `[x1, y1, x2, y2]` 解析；若為其他 JSON 格式且畫框歪掉，可加上 `--bbox_format xyxy`。)*
 
 ### 選用工具：純瑕疵無框原圖匯出（`export_clean_defects.py`）
 若需將工程師確認的純瑕疵無框原圖獨立匯出給其他模型或人工複檢：
@@ -483,12 +524,18 @@ python3 export_clean_defects.py
 * **`plot_dataset1_eval.py` & `eval_and_plot_dataset2.py`**：
   * 預設 `--musc_thr 0.2690`、`--foundad_thr 0.157908`，可透過指令列覆蓋。
   * `eval_and_plot_dataset2.py` 亦支援直接傳入 `escape_ranking_report.txt`。
-* **`run_speed_ablation.sh`**：
+* **`run_speed_ablation.sh` & `run_speed_ablation_full.sh`**：
   * `CLEAN_TILE_CACHE`：`0`（保留快取）或 `1`（每批跑完後精準刪除 `./datasets/fab_inside_muscv2_*<BATCH>*_tiled_pool` 與對應 `*_cached_tile_manifest.json`，不會刪除原圖）。
   * 比較消融組加速倍率時，因消融組會命中切塊快取（Step 0+1 ≈ 0 秒），建議以各組 `log.txt` 中的 **Step 2 耗時** 作為公平基準。
 * **`analyze_batch_drift.py` & `analyze_unsupervised_thresholds.py`**：
   * 皆支援 `master_gt.csv`（讀取 `engineer_confirmed == 1`）或 `dataset2_gt.csv`（讀取 `gt_label == 1`），並優先擷取晶圓 Lot.Slot ID 比對。
   * 預設 `--fixed_thr 0.2690`、`--out_dir ./ablation_results/w1_offline`。
+* **`summarize_ablation.py`**：
+  * `--manifest`：指定 `ablation_manifest.csv` 路徑（若想對舊版 `run_speed_ablation.sh` 自動算加速比，可手動將先前跑完的 Baseline 依相同欄位補入，`config` 填 `peer150_L4`）。
+  * `--gt`：支援 `master_gt.csv` 或 `dataset2_gt.csv`；優先擷取晶圓 Lot.Slot ID 比對。
+* **`draw_json_bboxes.py`**：
+  * `--input_dir` / `--output_dir`：指定讀取與輸出資料夾；加上 `--recursive` 可遞迴掃描子資料夾。
+  * `--bbox_format`：針對一般 4 數字陣列預設為 `xywh`（COCO），可切換 `xyxy`；廠內 `mdc_object_coord` 多層嵌套格式則自動拆解並強制採 `xyxy`。
 
 ---
 
@@ -531,18 +578,24 @@ MuSc-V2/
 │   ├── fig_page8_d3_chipping_zoom.png
 │   ├── dataset2_slide7_summary.csv
 │   └── dataset2_musc_top5_caught_defects.csv
-└── ablation_results/                                    # [消融輸出] 階段 6 排程與離線分析輸出
-    ├── d3_filter_manifest.csv                           # Dataset 3 三組濾波消融報表對照表
-    ├── d3_speckle_*.log / d3_raw_unfiltered.log
-    ├── ablation_manifest.csv                            # 速度／層數消融各組報表對照表
-    ├── master_speed.log / <BATCH>__<CFG>.log
-    └── w1_offline/                                      # 免 GPU 離線消融輸出
-        ├── batch_drift_summary.csv
-        ├── fig_drift_boxplot_compare.png
-        ├── fig_drift_recall_compare.png
-        ├── unsupervised_thresholds_summary.csv
-        ├── fig_d2_score_boxplot_by_batch.png
-        └── fig_d2_threshold_dist.png
+├── ablation_results/                                    # [消融輸出] 階段 6 排程與離線分析輸出
+│   ├── d3_filter_manifest.csv                           # Dataset 3 三組濾波消融報表對照表
+│   ├── d3_speckle_*.log / d3_raw_unfiltered.log
+│   ├── ablation_manifest.csv                            # 速度／層數消融各組報表對照表
+│   ├── ablation_summary.csv / fig_speed_vs_recall.png   # summarize_ablation.py 輸出
+│   ├── master_speed.log / <BATCH>__<CFG>.log
+│   ├── chipping_gt_vis/                                 # draw_json_bboxes.py 輸出 (*_bbox.jpg, *_crop512.jpg, bbox_summary.csv)
+│   └── w1_offline/                                      # 免 GPU 離線消融輸出
+│       ├── batch_drift_summary.csv
+│       ├── fig_drift_boxplot_compare.png
+│       ├── fig_drift_recall_compare.png
+│       ├── unsupervised_thresholds_summary.csv
+│       ├── fig_d2_score_boxplot_by_batch.png
+│       └── fig_d2_threshold_dist.png
+└── ablation_results_full/                               # [全量消融] run_speed_ablation_full.sh 獨立輸出（12 組含 Baseline）
+    ├── ablation_manifest.csv
+    ├── ablation_summary.csv / fig_speed_vs_recall.png
+    └── master_full.log / <BATCH>__<CFG>.log
 ```
 
 ### 2. 廠外公開資料集輸出結構（`./output/`）
@@ -555,18 +608,20 @@ MuSc-V2/
 ## 九、硬體資源評估與突發狀況排解（FAQ）
 
 ### Q1：跑 700 張、2,550 張或 4,705 張 5000×5000 大圖，CPU RAM、GPU VRAM 或硬碟會爆嗎？
-* **GPU VRAM（已針對 H100 80 GB 動態優化）**：單層單塊 512×512 特徵約佔 **2.67 MiB**（fp16）。
-  * **W639 / W646 / W642**（單格 ≤ 2,550 張）：4 層特徵庫約 7.6–26.6 GiB，`1_infer_muscv2_no_gt.py` 會自動將全 4 層與 `bank_host` 常駐 H100 VRAM（預留 18 GiB 緩衝）。
-  * **Dataset 2**（4,705 張）：單層約 12.3 GiB、4 層約 49.1 GiB；程式會自動將 4 層放 CPU RAM、`bank_host` 留 H100 VRAM，避免 OOM。
+* **GPU VRAM（已套用動態 VRAM 優化）**：單層單塊 512×512 特徵約佔 **2.67 MiB**（fp16）。
+  * **W639 / W646 / W642**（單格 ≤ 2,550 張）：4 層特徵庫約 7.6–26.6 GiB，`1_infer_muscv2_no_gt.py` 會自動將全 4 層與 `bank_host` 常駐 GPU VRAM（預留 18 GiB 緩衝）。
+  * **Dataset 2**（4,705 張）：單層約 12.3 GiB、4 層約 49.1 GiB；程式會自動將 4 層放 CPU RAM、`bank_host` 留 GPU VRAM，避免 OOM。
   * **注意**：因優化後會積極使用顯存，開跑前請先用 `nvidia-smi` 確認同一張 GPU 上沒有其他大型任務（如 FoundAD）同時執行。若使用小顯卡報 OOM，調降 `INFER_BATCH_SIZE`（如 `16` 或 `8`）。
 * **CPU RAM（安全）**：在 128 GiB Docker 容器內皆有充足安全餘裕；若容器 RAM 較小被 Kill，可改用 `split_dataset_muscv2.sh` 分包執行。
 * **硬碟空間（開跑前必查）**：切塊預設採無壓縮 PNG（`compress_level=0`）：700 張約佔 **68 GB**，2,770 張約佔 **260–300 GB**，三批（W639 + W646 + W642）同時保留約 **480 GB**。若空間低於 500 GB，請於 `run_speed_ablation.sh` 將 `CLEAN_TILE_CACHE=1` 打開，或將 `compress_level=0` 改為 `1`。
 
-### Q2：想確認 H100 優化有沒有生效，或想還原成舊版怎麼辦？
+### Q2：想確認動態 VRAM 優化有沒有生效，或想還原成舊版怎麼辦？
 * 檢查該次執行的 `log.txt`，看到 `🚀 全層常駐 GPU VRAM` 或 `bank_host=GPU` 即為生效，且結尾會印出 `[📊 Step 2 GPU VRAM 峰值]`。
 * 如需還原舊版（`total_tiles <= 1200` 門檻）：
   ```bash
-  cp 1_infer_muscv2_no_gt.py.bak_before_h100 1_infer_muscv2_no_gt.py
+  git checkout <優化前commit_hash> -- 1_infer_muscv2_no_gt.py
+  # 若本機曾執行 patch_dynamic_vram.py，亦可執行：
+  cp 1_infer_muscv2_no_gt.py.bak_legacy 1_infer_muscv2_no_gt.py
   ```
 
 ### Q3：如果資料集裡正常圖跟瑕疵圖是 1:1（甚至 100% 都是瑕疵圖），MuSc-V2 還抓得到嗎？

@@ -1245,7 +1245,7 @@ def _run_msm_for_single_layer(
     patch_scores_accum: torch.Tensor,
     t_total_infer_start: float,
 ) -> None:
-    """針對單一層特徵：先執行原論文 SNAMD (L2正規化 + 多尺度 SWPooling 融合壓縮)，再執行單次 MSM 互評 (H100 80GB 動態 VRAM 優化版)。"""
+    """針對單一層特徵：先執行原論文 SNAMD (L2正規化 + 多尺度 SWPooling 融合壓縮)，再執行單次 MSM 互評 (動態 VRAM 優化版)。"""
     free_vram, total_vram = (0, 0)
     if device.type == "cuda":
         free_vram, total_vram = torch.cuda.mem_get_info(device)
@@ -1355,7 +1355,7 @@ def run_muscv2_zero_shot_inference(
     amp_dtype_str: str = "bf16",
 ):
     """
-    執行 MuSc-V2 Training-Free & Zero-Shot 互評推論管線 (H100 80GB 優化版)：
+    執行 MuSc-V2 Training-Free & Zero-Shot 互評推論管線 (動態 VRAM 優化版)：
     - 依 (y, x) 座標分批執行 SNAMD (SWPooling) 與 MSM。
     - 動態偵測 GPU 剩餘 VRAM：顯存足夠時將多層特徵庫與 MSM bank_host 全程常駐 GPU。
     - 跨座標彙整每片晶圓「全片最高分 Patch」的倒數第二層特徵，最後統一執行原論文全晶圓級 RsCon (k=7 WMO)。
